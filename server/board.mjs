@@ -1,28 +1,31 @@
-// Builds the one response the phone downloads: every train due at the chosen
-// stations, plus each of those trains' remaining stops (so the phone can show
+// Builds the one response the phone downloads: every train and bus due at the
+// chosen stops, plus each of those trains' remaining stops (so the phone can show
 // "this train reaches Union Sq at 8:41" underground, with no network), plus the
-// alerts that touch those lines or stations. Pure: no I/O, `now` is passed in.
+// alerts that touch those lines or stops. Pure: no I/O, `now` is passed in.
 
 export const HORIZON = 90 * 60;        // trains further out than this are left out
 export const PER_PLATFORM = 8;         // next N trains per platform direction
+export const PER_BUS_STOP = 5;
 export const ALERT_LOOKAHEAD = 36 * 3600; // planned work starting within this window
 const DEPARTED_GRACE = 30;             // keep a train ~30 s after its predicted time
 const DESCRIPTION_MAX = 1500;
 
 // Realtime stop ids are station id + N/S ("127N"); station ids are 3 characters.
 const stationOf = (stopId) => stopId.slice(0, 3);
+// Bus stop ids are 6 digits and already name one side of the street.
+const busStopOf = (stopId) => stopId;
 
-export function buildArrivals({ trips, stations, now }) {
+export function buildArrivals({ trips, stations, now, placeOf = stationOf, perPlatform = PER_PLATFORM }) {
   const wanted = new Set(stations);
   const platforms = {};
   const kept = [];
   const tripIndex = new Map();
   for (const trip of trips) {
-    const first = trip.stops.findIndex((stop) => wanted.has(stationOf(stop.stop)) && stop.time >= now - DEPARTED_GRACE);
+    const first = trip.stops.findIndex((stop) => wanted.has(placeOf(stop.stop)) && stop.time >= now - DEPARTED_GRACE);
     if (first < 0) continue;
     const remaining = trip.stops.slice(first);
     for (const stop of remaining) {
-      if (!wanted.has(stationOf(stop.stop)) || stop.time < now - DEPARTED_GRACE || stop.time > now + HORIZON) continue;
+      if (!wanted.has(placeOf(stop.stop)) || stop.time < now - DEPARTED_GRACE || stop.time > now + HORIZON) continue;
       if (!tripIndex.has(trip)) {
         tripIndex.set(trip, kept.length);
         kept.push({ id: trip.tripId, route: trip.routeId, stops: remaining.map((later) => [later.stop, later.time]) });
@@ -32,7 +35,7 @@ export function buildArrivals({ trips, stations, now }) {
   }
   for (const list of Object.values(platforms)) {
     list.sort((left, right) => left[1] - right[1]);
-    list.length = Math.min(list.length, PER_PLATFORM);
+    list.length = Math.min(list.length, perPlatform);
   }
   // Drop trips that only appeared past the per-platform cut.
   const used = new Set(Object.values(platforms).flatMap((list) => list.map(([index]) => index)));
@@ -48,42 +51,66 @@ function relevantPeriod(periods, now) {
   return periods.find((period) => (period.end === 0 || period.end >= now) && period.start <= now + ALERT_LOOKAHEAD) ?? null;
 }
 
-export function buildAlerts({ alerts, routes, stations, now }) {
+// Bus alert text carries HTML entities for invisible joiners.
+const cleanText = (text) => text.replace(/&#x200[b-d];|[\u200b-\u200d]/gi, '');
+
+export function buildAlerts({ alerts, routes, stations, now, placeOf = stationOf }) {
   const wanted = new Set(stations);
   const result = [];
   for (const alert of alerts) {
     const touchesRoute = [...alert.routes].some((route) => routes.has(route));
-    const touchesStation = [...alert.stops].some((stop) => wanted.has(stationOf(stop)));
+    const touchesStation = [...alert.stops].some((stop) => wanted.has(placeOf(stop)));
     if (!touchesRoute && !touchesStation) continue;
     const period = relevantPeriod(alert.periods, now);
     if (!period) continue;
+    const description = cleanText(alert.description);
     result.push({
       id: alert.id,
       type: alert.type,
       routes: [...alert.routes].filter((route) => routes.has(route)),
       start: period.start,
       end: period.end,
-      header: alert.header,
-      description: alert.description.length > DESCRIPTION_MAX ? `${alert.description.slice(0, DESCRIPTION_MAX)}…` : alert.description,
+      header: cleanText(alert.header),
+      description: description.length > DESCRIPTION_MAX ? `${description.slice(0, DESCRIPTION_MAX)}…` : description,
     });
   }
-  // Happening now first, then by start time.
-  const activeNow = (alert) => alert.start <= now;
-  return result.sort((left, right) => Number(activeNow(right)) - Number(activeNow(left)) || left.start - right.start);
+  return sortAlerts(result, now);
 }
 
-export function buildBoard({ feeds, alertsFeed, stations, stationRoutes, now }) {
+// Happening now first, then by start time.
+function sortAlerts(alerts, now) {
+  const activeNow = (alert) => alert.start <= now;
+  return alerts.sort((left, right) => Number(activeNow(right)) - Number(activeNow(left)) || left.start - right.start);
+}
+
+// Buses, in the same shape; their trips are numbered after the subway's.
+function addBuses(board, { busFeed, busAlertsFeed, buses, busRoutes, now }) {
+  const { platforms, trips } = buildArrivals({ trips: busFeed.trips, stations: buses, now, placeOf: busStopOf, perPlatform: PER_BUS_STOP });
+  const offset = board.trips.length;
+  for (const [stop, list] of Object.entries(platforms)) board.platforms[stop] = list.map(([index, time]) => [index + offset, time]);
+  board.trips.push(...trips);
+  board.busTime = busFeed.timestamp;
+  if (!busAlertsFeed) return;
+  const routes = new Set([...buses.flatMap((stop) => busRoutes.get(stop) ?? []), ...trips.map((trip) => trip.route)]);
+  const alerts = buildAlerts({ alerts: busAlertsFeed.alerts, routes, stations: buses, now, placeOf: busStopOf });
+  board.alerts = sortAlerts([...(board.alerts ?? []), ...alerts], now);
+}
+
+export function buildBoard({ feeds, alertsFeed, stations, stationRoutes, now, buses = [], busFeed = null, busAlertsFeed = null, busRoutes = new Map() }) {
   const trips = feeds.flatMap((feed) => feed.trips);
   const { platforms, trips: keptTrips } = buildArrivals({ trips, stations, now });
   const routes = new Set(stations.flatMap((station) => stationRoutes.get(station) ?? []));
   for (const trip of keptTrips) routes.add(trip.route);
   const feedTimes = feeds.map((feed) => feed.timestamp).filter(Boolean);
-  return {
+  const board = {
     v: 1,
     now,
     feedTime: feedTimes.length ? Math.min(...feedTimes) : 0,
+    busTime: 0, // stays 0 when buses were asked for but their feed is down
     platforms,
     trips: keptTrips,
     alerts: alertsFeed ? buildAlerts({ alerts: alertsFeed.alerts, routes, stations, now }) : null,
   };
+  if (buses.length && busFeed) addBuses(board, { busFeed, busAlertsFeed, buses, busRoutes, now });
+  return board;
 }

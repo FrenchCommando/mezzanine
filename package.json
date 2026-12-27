@@ -8,6 +8,7 @@
     "test": "node --test test/*.test.mjs",
     "precache": "node scripts/precache.mjs",
     "stations": "node scripts/stations.mjs",
+    "geo": "node scripts/geo.mjs",
     "icons": "node scripts/icons.mjs"
   }
 }

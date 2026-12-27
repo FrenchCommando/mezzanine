@@ -11,6 +11,7 @@ self.Mezzanine = (() => {
   const DATA_CACHE = 'mezzanine-data';
   const FAVORITES_KEY = '/__mezzanine/favorites';
   const SNAPSHOT_KEY = '/__mezzanine/snapshot';
+  const NEARBY_KEY = '/__mezzanine/nearby';
 
   async function readJson(key) {
     const cache = await caches.open(DATA_CACHE);
@@ -27,11 +28,11 @@ self.Mezzanine = (() => {
   const isBoard = (value) => value && value.v === 1 && typeof value.now === 'number'
     && value.platforms && typeof value.platforms === 'object' && Array.isArray(value.trips);
 
-  async function fetchBoard(stations, timeoutMs) {
+  async function fetchBoard({ stations, buses }, timeoutMs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetch(`${self.registration?.scope ?? ''}api/board?stations=${stations.join(',')}`, {
+      const response = await fetch(`${self.registration?.scope ?? ''}api/board?stations=${stations.join(',')}&buses=${buses.join(',')}`, {
         cache: 'no-store', redirect: 'error', credentials: 'omit', signal: controller.signal,
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -46,15 +47,23 @@ self.Mezzanine = (() => {
     }
   }
 
-  // Station ids for a favorites list: every platform of every chosen complex.
-  const stationsOf = (favorites) => [...new Set(favorites.flatMap((favorite) => favorite.stations))].sort();
+  // Stop ids for a favorites list: every platform of every chosen complex, and
+  // bus stops. A favorite is { complex, stations, hidden } or { bus, hidden }.
+  const stopsOf = (favorites) => ({
+    stations: [...new Set(favorites.flatMap((favorite) => favorite.stations ?? []))].sort(),
+    buses: [...new Set(favorites.flatMap((favorite) => favorite.bus ?? []))].sort(),
+  });
+
+  // Fetches a snapshot for { stations, buses }; the caller decides if it's kept.
+  async function load(stops, timeoutMs) {
+    if (!stops.stations.length && !stops.buses.length) return null;
+    const board = await fetchBoard(stops, timeoutMs);
+    return { fetchedAt: Date.now(), ...stops, board };
+  }
 
   async function refresh(favorites, timeoutMs) {
-    const stations = stationsOf(favorites);
-    if (!stations.length) return null;
-    const board = await fetchBoard(stations, timeoutMs);
-    const snapshot = { fetchedAt: Date.now(), stations, board };
-    await writeJson(SNAPSHOT_KEY, snapshot);
+    const snapshot = await load(stopsOf(favorites), timeoutMs);
+    if (snapshot) await writeJson(SNAPSHOT_KEY, snapshot);
     return snapshot;
   }
 
@@ -63,7 +72,10 @@ self.Mezzanine = (() => {
     readFavorites: async () => (await readJson(FAVORITES_KEY)) ?? [],
     writeFavorites: (favorites) => writeJson(FAVORITES_KEY, favorites),
     readSnapshot: () => readJson(SNAPSHOT_KEY),
-    stationsOf,
+    readNearby: () => readJson(NEARBY_KEY),
+    writeNearby: (snapshot) => writeJson(NEARBY_KEY, snapshot),
+    stopsOf,
+    load,
     refresh,
   };
 })();

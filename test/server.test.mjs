@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { decodeFeed } from '../server/gtfsrt.mjs';
-import { buildAlerts, buildArrivals, HORIZON, PER_PLATFORM } from '../server/board.mjs';
+import { buildAlerts, buildArrivals, buildBoard, HORIZON, PER_PLATFORM } from '../server/board.mjs';
 import { createFeedCache, TRAIN_FEEDS } from '../server/feeds.mjs';
 import { createApp } from '../server/main.mjs';
 import { currentBlock, render, siteFiles } from '../scripts/precache.mjs';
@@ -137,4 +137,38 @@ test('station ids are unique and 3 characters, as the server assumes', () => {
 
 test('sw.js lists the current site (run `npm run precache` if this fails)', () => {
   assert.equal(currentBlock().block.replace(/\r\n/g, '\n'), render(siteFiles()));
+});
+
+test('buses: same shape, own stops, numbered after the trains, alerts merged', () => {
+  const busTrip = { tripId: 'bus-1', routeId: 'M15+', stops: [{ stop: '401000', time: NOW + 30 }, { stop: '402000', time: NOW + 300 }] };
+  const alert = { id: 'bus-alert', type: '', header: 'Southbound &#x200c;M15', description: '', stops: new Set(), routes: new Set(['M15+']), periods: [] };
+  const board = buildBoard({
+    feeds: [{ timestamp: NOW, trips: [makeTrip('train-1', [['127N', NOW + 60]])] }], alertsFeed: { alerts: [] },
+    stations: ['127'], stationRoutes: new Map([['127', ['1']]]), now: NOW,
+    buses: ['401000'], busFeed: { timestamp: NOW - 5, trips: [busTrip] }, busAlertsFeed: { alerts: [alert] }, busRoutes: new Map(),
+  });
+  assert.deepEqual(board.platforms, { '127N': [[0, NOW + 60]], 401000: [[1, NOW + 30]] });
+  assert.equal(board.trips[1].id, 'bus-1');
+  assert.equal(board.busTime, NOW - 5);
+  assert.deepEqual(board.alerts.map(({ header }) => header), ['Southbound M15']);
+});
+
+test('server: buses alone work, trains survive a bus outage, tiles are served', async () => {
+  const train = { timestamp: NOW, trips: [makeTrip('train-1', [['127N', NOW + 60]])] };
+  const request = async (feedCache, url) => {
+    let status, body = '';
+    const res = { writeHead: (code) => { status = code; }, end: (chunk) => { body = String(chunk ?? ''); } };
+    await createApp({ feedCache, clock: () => NOW })({ url, method: 'GET', headers: {} }, res);
+    return { status, body };
+  };
+  const down = { trainFeeds: async () => [train], alerts: async () => null, buses: async () => null, busAlerts: async () => null };
+  const mixed = await request(down, '/api/board?stations=127&buses=401000');
+  assert.equal(mixed.status, 200);
+  assert.equal(JSON.parse(mixed.body).busTime, 0);
+  assert.equal((await request(down, '/api/board?buses=401000')).status, 503);
+  assert.equal((await request(down, '/api/board?buses=127')).status, 400);
+  const busOnly = { ...down, buses: async () => ({ timestamp: NOW, trips: [] }) };
+  assert.equal((await request(busOnly, '/api/board?buses=401000')).status, 200);
+  assert.ok(JSON.parse((await request(down, '/map/streets/4823-6160.json?v=x')).body).length > 10);
+  assert.equal((await request(down, '/map/streets/1-1.json')).body, '[]');
 });

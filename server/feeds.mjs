@@ -9,8 +9,13 @@ const BASE = 'https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/';
 // gtfs-7 exists but is an empty stub: the 7 is in nyct/gtfs.
 export const TRAIN_FEEDS = ['gtfs', 'gtfs-ace', 'gtfs-bdfm', 'gtfs-g', 'gtfs-jz', 'gtfs-l', 'gtfs-nqrw', 'gtfs-si'].map((name) => `nyct/${name}`);
 export const ALERTS_FEED = 'camsys/subway-alerts';
+// Buses come from another MTA server, one feed for the whole city.
+export const BUS_FEED = 'https://gtfsrt.prod.obanyc.com/tripUpdates';
+export const BUS_ALERTS_FEED = 'https://gtfsrt.prod.obanyc.com/alerts';
+const urlOf = (name) => (name.startsWith('https:') ? name : BASE + encodeURIComponent(name));
 
 const FRESH_MS = 20_000;
+const BUS_FRESH_MS = 30_000; // about 2 MB each time, so a little less often
 const ALERTS_FRESH_MS = 60_000;
 const RESCAN_MS = 10 * 60_000;
 // Below the phone's 6 s timeout, so one hanging feed still leaves time to answer
@@ -23,7 +28,7 @@ export function createFeedCache({ fetchImpl = fetch, clock = Date.now } = {}) {
   let lastScan = 0;
 
   async function load(name) {
-    const response = await fetchImpl(BASE + encodeURIComponent(name), { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+    const response = await fetchImpl(urlOf(name), { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
     if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
     return decodeFeed(new Uint8Array(await response.arrayBuffer()));
   }
@@ -75,5 +80,7 @@ export function createFeedCache({ fetchImpl = fetch, clock = Date.now } = {}) {
   return {
     trainFeeds,
     alerts: () => get(ALERTS_FEED, ALERTS_FRESH_MS),
+    buses: () => get(BUS_FEED, BUS_FRESH_MS),
+    busAlerts: () => get(BUS_ALERTS_FEED, ALERTS_FRESH_MS),
   };
 }

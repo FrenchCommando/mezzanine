@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Mezzanine — your trains, before you need them</title>
   <meta name="description" content="NYC subway arrivals for your stations, already on your phone when you get underground.">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="css/style.css">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="icon" href="icon-192.png" type="image/png" sizes="192x192">
@@ -17,9 +18,15 @@
 <body>
   <header>
     <a class="brand" href="#board">Mezzanine</a>
-    <nav><a href="#board">Trains</a><a href="#alerts">Alerts</a><a href="#stations">Stations</a><a href="#about">About</a></nav>
+    <nav><a href="#board">Saved</a><a href="#nearby">Nearby</a><a href="#map">Map</a><a href="#alerts">Alerts</a><a href="#stations">Edit</a></nav>
   </header>
   <main id="app"><noscript>This app needs JavaScript.</noscript></main>
+  <!-- Outside #app, which is redrawn often: the map has to stay put. -->
+  <section id="map-view" hidden>
+    <div id="map"></div>
+    <button id="map-locate" data-action="locate">My location</button>
+    <div id="map-card"></div>
+  </section>
   <script src="js/snapshot.js"></script>
   <script type="module" src="js/app.js"></script>
 </body>

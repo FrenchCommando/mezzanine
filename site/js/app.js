@@ -1,73 +1,104 @@
-// Views (hash routes) + the refresh loop. All data shown comes from the stored
-// snapshot (js/snapshot.js); the network only replaces it.
-import { age, alertText, clockTime, countdown, escapeHtml, minutesAway, routeBullet } from './format.js';
+// Views (hash routes), actions and startup. All live times shown come from
+// stored snapshots (js/snapshot.js, js/loader.js); the network only replaces them.
+import { age, alertText, clockTime, countdown, distanceText, escapeHtml, minutesAway, routeBullet } from './format.js';
+import { createLoader } from './loader.js';
+import { busPlace, byDistance, distanceTo, favoriteFor, keyOf, nearbyPlaces, routesOf, subwayPlace } from './places.js';
 
-const { readFavorites, writeFavorites, readSnapshot, refresh, stationsOf } = self.Mezzanine;
+const { readFavorites, writeFavorites, readSnapshot, readNearby, writeNearby, refresh, load, stopsOf } = self.Mezzanine;
 
 const FETCH_TIMEOUT_MS = 6000;   // subway Wi-Fi: give up fast, keep the snapshot
-const REFRESH_EVERY_S = 30;
-const MAX_BACKOFF_S = 60;        // short: the bad Wi-Fi may drop at any moment
-const OPEN_TRIP_KEY = 'mezzanine-open-trip';
 const LIVE_FOR_S = 90;           // a snapshot younger than this is shown as live
-const ROWS_PER_DIRECTION = 4;
 const DEPARTED_GRACE_S = 30;
+const POSITION_FOR_S = 30 * 60;  // an older position is no longer "where I am"
+const OPEN_TRIP_KEY = 'mezzanine-open-trip';
+const ORDER_KEY = 'mezzanine-order';       // 'near' once "Nearest first" is on
+const POSITION_KEY = 'mezzanine-position'; // stays on this phone; exists once location was allowed
 
 const app = document.getElementById('app');
+const mapView = document.getElementById('map-view');
+const mapCard = document.getElementById('map-card');
+
 const state = {
-  complexes: [], complexById: new Map(), platformByStop: new Map(),
-  favorites: [], snapshot: null,
-  loading: false, refreshAgain: false, lastError: null, failures: 0, timer: null,
-  searchQuery: '', nearby: null,
+  places: [], placeByKey: new Map(), platformByStop: new Map(),
+  favorites: [],
+  position: null, positionError: null, locating: false,
+  nearestFirst: localStorage.getItem(ORDER_KEY) === 'near',
+  nearbyKind: 'all',
+  searchQuery: '',
+  listHash: '#board', // where "Back" goes from a train
+  map: null, mapLoading: false, mapError: null,
 };
 
 const nowSec = () => Date.now() / 1000;
-const stopName = (stopId) => state.platformByStop.get(stopId.slice(0, 3))?.name ?? stopId;
-const favoriteStops = () => new Set(stationsOf(state.favorites));
+const route = () => (location.hash.slice(1) || 'board').split('/');
+const isBusStop = (stopId) => /^\d{6}$/.test(stopId);
+const stopName = (stopId) => (isBusStop(stopId) ? state.placeByKey.get(`b${stopId}`)?.name : state.platformByStop.get(stopId.slice(0, 3))?.name) ?? stopId;
+const favoriteOf = (place) => state.favorites.find((favorite) => keyOf(favorite) === place.key);
+const stopsOfPlaces = (places) => stopsOf(places.map(favoriteFor));
+const currentPosition = () => (state.position && nowSec() - state.position.at < POSITION_FOR_S ? state.position : null);
 
-// ---------- refresh loop ----------
+// ---------- live data: saved places, the Nearby list, the place open on the map ----------
 
-async function refreshNow() {
-  if (!state.favorites.length) return;
-  // Asked while a request is in flight (station added, network back): that
-  // request may be hanging or outdated, so go again as soon as it ends.
-  if (state.loading) { state.refreshAgain = true; return; }
-  state.loading = true;
-  render();
-  try {
-    state.snapshot = await refresh(state.favorites, FETCH_TIMEOUT_MS);
-    state.lastError = null;
-    state.failures = 0;
-  } catch (error) {
-    state.lastError = error.message;
-    state.failures += 1;
-  } finally {
-    state.loading = false;
-    render();
-    if (state.refreshAgain) {
-      state.refreshAgain = false;
-      state.failures = 0;
-      refreshNow();
-    } else schedule();
-  }
+const saved = createLoader({
+  wanted: () => stopsOf(state.favorites),
+  fetchSnapshot: () => refresh(state.favorites, FETCH_TIMEOUT_MS),
+  onChange: () => render(),
+});
+
+function nearbyLists() {
+  const position = currentPosition();
+  if (!position) return null;
+  const lists = nearbyPlaces(state.places, position);
+  if (state.nearbyKind === 'subway') lists.bus = [];
+  if (state.nearbyKind === 'bus') lists.subway = [];
+  return lists;
+}
+const nearby = createLoader({
+  wanted: () => {
+    const lists = route()[0] === 'nearby' && nearbyLists();
+    return lists ? stopsOfPlaces([...lists.subway, ...lists.bus].map(({ place }) => place)) : null;
+  },
+  fetchSnapshot: async (stops) => {
+    const snapshot = await load(stops, FETCH_TIMEOUT_MS);
+    await writeNearby(snapshot);
+    return snapshot;
+  },
+  onChange: () => render(),
+});
+
+const mapPlace = () => { const [view, key] = route(); return view === 'map' ? state.placeByKey.get(key) ?? null : null; };
+const onMap = createLoader({
+  wanted: () => { const place = mapPlace(); return place && stopsOfPlaces([place]); },
+  fetchSnapshot: (stops) => load(stops, FETCH_TIMEOUT_MS),
+  onChange: () => render(),
+});
+
+const loaders = [saved, nearby, onMap];
+const viewLoader = () => ({ nearby, map: onMap })[route()[0]] ?? saved;
+
+// The newest snapshot that answers for this place, whichever view loaded it.
+function loaderFor(place) {
+  const stops = stopsOfPlaces([place]);
+  return loaders.filter((loader) => loader.covers(stops)).sort((left, right) => left.age() - right.age())[0] ?? null;
 }
 
-// Every 30 s while on screen, 60 s after a failure. Hidden pages don't poll.
-function schedule() {
-  clearTimeout(state.timer);
-  if (document.visibilityState !== 'visible') return;
-  const delay = Math.min(REFRESH_EVERY_S * 2 ** state.failures, MAX_BACKOFF_S);
-  state.timer = setTimeout(refreshNow, delay * 1000);
-}
-
-function snapshotAge() {
-  return state.snapshot ? nowSec() - state.snapshot.fetchedAt / 1000 : Infinity;
+// Loads what the current view needs unless it already has it fresh.
+function refreshView({ olderThan = 15 } = {}) {
+  for (const loader of loaders) loader.stop();
+  const loader = viewLoader();
+  const place = mapPlace();
+  const complete = loader === saved ? loader.covers(stopsOf(state.favorites))
+    : loader === onMap ? Boolean(place) && loader.covers(stopsOfPlaces([place]))
+    : Boolean(nearbyLists()) && loader.covers(stopsOfPlaces(Object.values(nearbyLists()).flat().map(({ place }) => place)));
+  if (complete && loader.age() <= olderThan && !loader.lastError) loader.schedule();
+  else loader.run();
 }
 
 // The service worker may have saved a newer snapshot than the one on screen.
 async function adoptStoredSnapshot() {
   const stored = await readSnapshot();
-  if (stored && stored.fetchedAt > (state.snapshot?.fetchedAt ?? 0)) {
-    state.snapshot = stored;
+  if (stored && stored.fetchedAt > (saved.snapshot?.fetchedAt ?? 0)) {
+    saved.snapshot = stored;
     render();
   }
 }
@@ -76,128 +107,196 @@ document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'visible') {
     render(); // countdowns first: they are as old as the last time on screen
     await adoptStoredSnapshot();
-    if (snapshotAge() > 15) refreshNow(); else schedule();
+    if (wantsPosition()) locate();
+    refreshView();
   } else {
-    clearTimeout(state.timer);
+    loaders.forEach((loader) => loader.stop());
     // Leaving the app: let the service worker take one more snapshot, so the
     // phone goes into your pocket with the freshest data the network allows.
-    if (snapshotAge() > 60) navigator.serviceWorker?.controller?.postMessage('refresh');
+    if (saved.age() > 60) navigator.serviceWorker?.controller?.postMessage('refresh');
   }
 });
-window.addEventListener('online', () => { state.failures = 0; refreshNow(); });
+window.addEventListener('online', () => viewLoader().retryNow());
 
-// ---------- views ----------
+// ---------- location ----------
 
-function statusBar() {
-  const snapshot = state.snapshot;
-  if (!state.favorites.length) return '';
+// Only after the person allowed it once, and only where it's used.
+function wantsPosition() {
+  const view = route()[0];
+  return localStorage.getItem(POSITION_KEY) !== null && (view === 'nearby' || view === 'map' || (view === 'board' && state.nearestFirst));
+}
+
+// `exact`: the person asked for it, so don't settle for a recent position.
+function locate({ recenter = false, exact = false } = {}) {
+  if (state.locating) return;
+  if (!navigator.geolocation) { state.positionError = 'This browser has no location.'; render(); return; }
+  state.locating = true;
+  render();
+  navigator.geolocation.getCurrentPosition(({ coords }) => {
+    state.locating = false;
+    state.positionError = null;
+    state.position = { lat: coords.latitude, lon: coords.longitude, at: nowSec() };
+    localStorage.setItem(POSITION_KEY, JSON.stringify(state.position));
+    state.map?.setPosition(state.position, recenter);
+    render();
+    if (route()[0] === 'nearby') refreshView();
+  }, (error) => {
+    state.locating = false;
+    state.positionError = error.code === error.PERMISSION_DENIED
+      ? 'Location is turned off for this app. You can allow it in your phone or browser settings.'
+      : 'Your phone could not find your location.';
+    render();
+  }, { enableHighAccuracy: true, timeout: 10000, maximumAge: exact ? 0 : 20000 });
+}
+
+// ---------- pieces ----------
+
+function statusBar(loader) {
+  const { snapshot, loading, lastError } = loader;
   let text, tone;
   if (!snapshot) {
-    text = state.loading ? 'Loading…' : `No data yet${state.lastError ? ` · ${escapeHtml(state.lastError)}` : ''}`;
-    tone = state.loading ? 'live' : 'stale';
+    text = loading ? 'Loading…' : `No data yet${lastError ? ` · ${escapeHtml(lastError)}` : ''}`;
+    tone = loading ? 'live' : 'stale';
   } else {
-    const snapshotSeconds = snapshotAge();
-    const fresh = snapshotSeconds < LIVE_FOR_S && !state.lastError;
+    const seconds = loader.age();
+    const fresh = seconds < LIVE_FOR_S && !lastError;
     tone = fresh ? 'live' : 'stale';
-    text = fresh
-      ? `Live · updated ${age(snapshotSeconds)} ago`
-      : `Snapshot from ${clockTime(snapshot.fetchedAt / 1000)} (${age(snapshotSeconds)} ago)`;
-    if (state.loading) text += ' · updating…';
-    else if (state.lastError) text += ` · ${escapeHtml(state.lastError)}`;
+    text = fresh ? `Live · updated ${age(seconds)} ago` : `Snapshot from ${clockTime(snapshot.fetchedAt / 1000)} (${age(seconds)} ago)`;
+    if (loading) text += ' · updating…';
+    else if (lastError) text += ` · ${escapeHtml(lastError)}`;
     const feedLag = snapshot.board.now - snapshot.board.feedTime;
     if (snapshot.board.feedTime && feedLag > 180) text += ` · MTA feed ${age(feedLag)} behind`;
   }
-  return `<div class="status ${tone}"><span>${text}</span><button data-action="refresh" ${state.loading ? 'disabled' : ''}>Refresh</button></div>`;
+  return `<div class="status ${tone}"><span>${text}</span><button data-action="refresh" ${loading ? 'disabled' : ''}>Refresh</button></div>`;
 }
 
-function arrivalsFor(key) {
-  const board = state.snapshot?.board;
+function arrivalRows(board, key, limit) {
   const now = nowSec();
-  return (board?.platforms[key] ?? []).filter(([, time]) => time >= now - DEPARTED_GRACE_S);
-}
-
-function directionBlock(platform, direction) {
-  const key = `${platform.stop}${direction}`;
-  const label = direction === 'N' ? platform.north : platform.south;
-  const arrivals = arrivalsFor(key);
-  if (!arrivals.length && /last stop/i.test(label)) return '';
-  const now = nowSec();
-  const rows = arrivals.slice(0, ROWS_PER_DIRECTION).map(([tripIndex, time]) => {
-    const trip = state.snapshot.board.trips[tripIndex];
-    const destination = stopName(trip.stops.at(-1)[0]);
+  return (board.platforms[key] ?? []).filter(([, time]) => time >= now - DEPARTED_GRACE_S).slice(0, limit).map(([tripIndex, time]) => {
+    const trip = board.trips[tripIndex];
     const soon = minutesAway(time, now) <= 1 ? ' soon' : '';
-    return `<a class="train${soon}" href="#trip/${encodeURIComponent(trip.id)}/${key}">${routeBullet(trip.route)}<span class="dest">${escapeHtml(destination)}</span><span class="eta">${countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></a>`;
+    return `<a class="train${soon}" href="#trip/${encodeURIComponent(trip.id)}/${key}">${routeBullet(trip.route)}<span class="dest">${escapeHtml(stopName(trip.stops.at(-1)[0]))}</span><span class="eta">${countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></a>`;
   }).join('');
-  return `<div class="direction"><h3>${escapeHtml(label)} <span class="muted">${platform.routes.map(routeBullet).join('')}</span></h3>${rows || '<p class="muted small">No trains in the next 90 min</p>'}</div>`;
 }
+
+const directionsOf = (place) => place.complex.platforms.flatMap((platform) => [
+  { key: `${platform.stop}N`, label: platform.north, routes: platform.routes },
+  { key: `${platform.stop}S`, label: platform.south, routes: platform.routes },
+]);
+const heading = (label, routes) => `<h3>${escapeHtml(label)} <span class="muted">${routes.map(routeBullet).join('')}</span></h3>`;
+
+// The live times of one place. `brief` leaves out directions with nothing due.
+function placeTimes(place, { limit, hidden = [], brief = false }) {
+  const board = loaderFor(place)?.snapshot.board;
+  if (!board) return `<p class="muted small">${viewLoader().loading ? 'Loading…' : 'Not loaded yet: comes with the next refresh.'}</p>`;
+  if (place.kind === 'bus') {
+    const nothing = board.busTime ? 'No bus on its way right now' : 'The MTA bus feed is not answering';
+    return `<div class="direction">${heading(place.heading, place.routes)}${arrivalRows(board, place.stop, limit) || `<p class="muted small">${nothing}</p>`}</div>`;
+  }
+  const blocks = directionsOf(place).filter(({ key }) => !hidden.includes(key)).map(({ key, label, routes }) => {
+    const rows = arrivalRows(board, key, limit);
+    if (!rows && (brief || /last stop/i.test(label))) return '';
+    return `<div class="direction">${heading(label, routes)}${rows || '<p class="muted small">No trains in the next 90 min</p>'}</div>`;
+  }).join('');
+  return blocks || '<p class="muted small">No trains in the next 90 min</p>';
+}
+
+function placeCard(place, { metres = null, showMapLink = true, ...options }) {
+  const isSaved = Boolean(favoriteOf(place));
+  const distance = metres === null ? '' : `<span class="muted">${distanceText(metres)}</span>`;
+  const mapLink = showMapLink ? `<a href="#map/${place.key}">Map</a>` : '<button data-action="close-card" aria-label="Close">✕</button>';
+  return `<section class="card" data-place="${place.key}"><div class="place-head"><h2>${escapeHtml(place.name)}</h2>
+    <span class="place-actions">${distance}${mapLink}<button class="star" data-action="toggle" data-place="${place.key}" aria-pressed="${isSaved}" aria-label="${isSaved ? 'Remove from saved' : 'Save'}">${isSaved ? '★' : '☆'}</button></span></div>
+    ${placeTimes(place, options)}</section>`;
+}
+
+const locationNote = () => (state.positionError ? `<p class="muted small">${escapeHtml(state.positionError)}</p>` : state.locating && !currentPosition() ? '<p class="muted small">Finding where you are…</p>' : '');
+
+// ---------- views ----------
 
 function boardView() {
   if (!state.favorites.length) {
-    return `<section class="empty"><p>Pick the stations you use: home, work, transfers.</p><p>Every refresh downloads all of them at once, with each train's later stops, so they are already on your phone when you get underground.</p><a class="button" href="#stations">Add stations</a></section>`;
+    return `<section class="empty"><p>Save the stations and bus stops you use: home, work, transfers.</p><p>Every refresh downloads all of them at once, with each train's later stops, so they are already on your phone when you get underground.</p><p><a class="button" href="#nearby">See what's near me</a> <a class="button" href="#stations">Search</a></p></section>`;
   }
-  const loaded = new Set(state.snapshot?.stations ?? []);
-  const alerts = (state.snapshot?.board.alerts ?? []);
-  const activeAlerts = alerts.filter((alert) => alert.start <= nowSec()).length;
+  const alerts = saved.snapshot?.board.alerts ?? [];
+  const active = alerts.filter((alert) => alert.start <= nowSec()).length;
   const alertLink = alerts.length
-    ? `<a class="alerts-link" href="#alerts">⚠ ${activeAlerts} alert${activeAlerts === 1 ? '' : 's'} now${alerts.length > activeAlerts ? `, ${alerts.length - activeAlerts} planned` : ''} on your lines</a>`
+    ? `<a class="alerts-link" href="#alerts">⚠ ${active} alert${active === 1 ? '' : 's'} now${alerts.length > active ? `, ${alerts.length - active} planned` : ''} on your lines</a>`
     : '';
-  const cards = state.favorites.map((favorite) => {
-    const complex = state.complexById.get(favorite.complex);
-    if (!complex) return '';
-    const missing = favorite.stations.some((stop) => !loaded.has(stop));
-    const blocks = complex.platforms.flatMap((platform) => ['N', 'S']
-      .filter((direction) => !favorite.hidden.includes(`${platform.stop}${direction}`))
-      .map((direction) => directionBlock(platform, direction))).join('');
-    return `<section class="card"><h2>${escapeHtml(complex.name)}</h2>${missing ? '<p class="muted small">Not in the snapshot yet: loads on the next refresh.</p>' : blocks}</section>`;
-  }).join('');
-  return statusBar() + alertLink + cards;
+  const position = state.nearestFirst ? currentPosition() : null;
+  const places = state.favorites.map((favorite) => state.placeByKey.get(keyOf(favorite))).filter(Boolean);
+  const ordered = position ? byDistance(places, position) : places.map((place) => ({ place, metres: null }));
+  const toolbar = `<div class="toolbar"><button data-action="nearest-first" aria-pressed="${state.nearestFirst}">Nearest first</button></div>${state.nearestFirst ? locationNote() : ''}`;
+  return statusBar(saved) + alertLink + toolbar
+    + ordered.map(({ place, metres }) => placeCard(place, { metres, limit: 4, hidden: favoriteOf(place).hidden })).join('');
+}
+
+function nearbyView() {
+  const lists = nearbyLists();
+  if (!lists) {
+    return `<section class="empty"><p>See the subway stations and bus stops around you, closest first, with live times.</p>${locationNote()}
+      <button data-action="locate" ${state.locating ? 'disabled' : ''}>Use my location</button>
+      <p class="muted small">Your location stays on your phone. The app only asks its server for the stops nearby, and the server keeps no record of it.</p></section>`;
+  }
+  const kinds = [['all', 'All'], ['subway', 'Subway'], ['bus', 'Bus']]
+    .map(([kind, label]) => `<button data-action="nearby-kind" data-kind="${kind}" aria-pressed="${state.nearbyKind === kind}">${label}</button>`).join('');
+  const toolbar = `<div class="toolbar">${kinds}<button data-action="locate" ${state.locating ? 'disabled' : ''}>${state.locating ? 'Locating…' : 'Update location'}</button></div>${locationNote()}`;
+  const limit = state.nearbyKind === 'all' ? 1 : 2; // both kinds together: keep it short
+  const section = (title, list) => (list.length ? `<h2>${title}</h2>${list.map(({ place, metres }) => placeCard(place, { metres, limit, brief: true })).join('')}` : '');
+  const cards = section('Subway', lists.subway) + section('Bus', lists.bus);
+  return (cards ? statusBar(nearby) : '') + toolbar + (cards || '<p>There are no New York City stations near you.</p>');
 }
 
 // The train being looked at is saved on its own: once it has left your station,
 // newer snapshots no longer contain it, and that is when you are riding it.
 function openTrip(tripId) {
-  const current = state.snapshot?.board.trips.find((trip) => trip.id === tripId);
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(OPEN_TRIP_KEY)); } catch { /* unreadable: treat as none */ }
-  if (saved?.trip.id !== tripId) saved = null;
-  if (!current) return saved;
+  const snapshot = loaders.map((loader) => loader.snapshot).filter((candidate) => candidate?.board.trips.some((trip) => trip.id === tripId))
+    .sort((left, right) => right.fetchedAt - left.fetchedAt)[0];
+  let opened = null;
+  try { opened = JSON.parse(localStorage.getItem(OPEN_TRIP_KEY)); } catch { /* unreadable: treat as none */ }
+  if (opened?.trip.id !== tripId) opened = null;
+  if (!snapshot || opened?.fetchedAt >= snapshot.fetchedAt) return opened;
+  const current = snapshot.board.trips.find((trip) => trip.id === tripId);
   // Keep stops already passed, so the list doesn't lose its start mid-ride.
   const firstStop = current.stops[0][0];
-  const passedCount = saved ? saved.trip.stops.findIndex(([stop]) => stop === firstStop) : 0;
-  const passed = passedCount > 0 ? saved.trip.stops.slice(0, passedCount) : [];
-  const opened = { trip: { ...current, stops: [...passed, ...current.stops] }, fetchedAt: state.snapshot.fetchedAt };
+  const passedCount = opened ? opened.trip.stops.findIndex(([stop]) => stop === firstStop) : 0;
+  const passed = passedCount > 0 ? opened.trip.stops.slice(0, passedCount) : [];
+  opened = { trip: { ...current, stops: [...passed, ...current.stops] }, fetchedAt: snapshot.fetchedAt };
   try { localStorage.setItem(OPEN_TRIP_KEY, JSON.stringify(opened)); } catch { /* storage full: still shown */ }
   return opened;
 }
 
 function tripView(encodedId, fromKey) {
   const opened = openTrip(decodeURIComponent(encodedId ?? ''));
-  const trip = opened?.trip;
-  if (!trip) return `${statusBar()}<p>That train is no longer in the snapshot. <a href="#board">Back</a></p>`;
+  const back = `<a class="button" href="${escapeHtml(state.listHash)}">Back</a>`;
+  if (!opened) return `<p>That one is no longer in the data on this phone.</p>${back}`;
+  const { trip } = opened;
   const now = nowSec();
   const start = Math.max(0, trip.stops.findIndex(([stop]) => stop === fromKey));
-  const mine = favoriteStops();
+  const { stations, buses } = stopsOf(state.favorites);
+  const mine = new Set([...stations, ...buses]);
   const rows = trip.stops.slice(start).map(([stop, time]) => {
     const past = time < now - DEPARTED_GRACE_S ? ' past' : '';
-    const star = mine.has(stop.slice(0, 3)) ? ' mine' : '';
+    const star = mine.has(isBusStop(stop) ? stop : stop.slice(0, 3)) ? ' mine' : '';
     return `<li class="${past}${star}"><span class="stop">${escapeHtml(stopName(stop))}</span><span class="eta">${past ? '' : countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></li>`;
   }).join('');
-  return `${statusBar()}<section class="card"><h2>${routeBullet(trip.route)} to ${escapeHtml(stopName(trip.stops.at(-1)[0]))}</h2>
-    <p class="muted small">Predicted times from the snapshot of ${clockTime(opened.fetchedAt / 1000)}. Your stations are starred.</p>
-    <ol class="stops">${rows}</ol></section><a class="button" href="#board">Back</a>`;
+  return `${saved.snapshot || saved.loading ? statusBar(saved) : ''}<section class="card"><h2>${routeBullet(trip.route)} to ${escapeHtml(stopName(trip.stops.at(-1)[0]))}</h2>
+    <p class="muted small">Predicted times as of ${clockTime(opened.fetchedAt / 1000)}. Your saved stops are starred.</p>
+    <ol class="stops">${rows}</ol></section>${back}`;
 }
 
 function alertWhen(alert) {
-  const now = nowSec();
-  if (alert.start <= now) return alert.end ? `Now, until ${new Date(alert.end * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : 'Now';
-  return `From ${new Date(alert.start * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}`;
+  const when = (time) => new Date(time * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  if (alert.start <= nowSec()) return alert.end ? `Now, until ${when(alert.end)}` : 'Now';
+  return `From ${when(alert.start)}`;
 }
 
 function alertsView() {
-  const alerts = state.snapshot?.board.alerts;
-  if (!alerts) return `${statusBar()}<p>No alerts loaded yet.</p>`;
-  if (!alerts.length) return `${statusBar()}<p>No alerts on your lines. <a href="#board">Back</a></p>`;
-  return statusBar() + alerts.map((alert) => `<section class="card alert">
+  if (!state.favorites.length) return '<p>Save a station or bus stop to see the alerts on its lines.</p>';
+  const alerts = saved.snapshot?.board.alerts;
+  if (!alerts) return `${statusBar(saved)}<p>No alerts loaded yet.</p>`;
+  if (!alerts.length) return `${statusBar(saved)}<p>No alerts on your lines.</p>`;
+  return statusBar(saved) + alerts.map((alert) => `<section class="card alert">
     <p class="small"><strong>${escapeHtml(alert.type || 'Alert')}</strong> · ${alertWhen(alert)} ${alert.routes.map(routeBullet).join('')}</p>
     <p>${alertText(alert.header)}</p>
     ${alert.description ? `<details data-id="${escapeHtml(alert.id)}"><summary>Details</summary><p class="small">${alertText(alert.description).replace(/\n/g, '<br>')}</p></details>` : ''}
@@ -205,79 +304,136 @@ function alertsView() {
 }
 
 const normalize = (text) => text.toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, ' ').trim();
+const searchIndex = new Map(); // place key -> words, filled on first search
 
 function searchResults() {
-  const chosen = new Set(state.favorites.map((favorite) => favorite.complex));
-  let list;
-  if (state.nearby) list = state.nearby;
-  else {
-    const words = normalize(state.searchQuery).split(' ').filter(Boolean);
-    if (!words.length) return '';
-    list = state.complexes.filter((complex) => {
-      const haystack = normalize(`${complex.name} ${complex.platforms.map((platform) => `${platform.name} ${platform.routes.join(' ')}`).join(' ')}`);
-      return words.every((word) => haystack.split(' ').some((token) => token.startsWith(word)));
-    }).slice(0, 30);
+  const words = normalize(state.searchQuery).split(' ').filter(Boolean);
+  if (!words.length) return '';
+  const matches = [];
+  for (const place of state.places) { // subway stations come first in the list
+    if (!routesOf(place).length) continue;
+    if (!searchIndex.has(place.key)) {
+      const names = place.kind === 'bus' ? '' : place.complex.platforms.map((platform) => platform.name).join(' ');
+      searchIndex.set(place.key, normalize(`${place.name} ${names} ${routesOf(place).join(' ')}`).split(' '));
+    }
+    const tokens = searchIndex.get(place.key);
+    if (words.every((word) => tokens.some((token) => token.startsWith(word)))) matches.push(place);
+    if (matches.length === 40) break;
   }
-  return `<ul class="results">${list.map((complex) => {
-    const routes = [...new Set(complex.platforms.flatMap((platform) => platform.routes))];
-    const action = chosen.has(complex.id) ? '<span class="muted small">added</span>' : `<button data-action="add" data-complex="${escapeHtml(complex.id)}">Add</button>`;
-    return `<li><span>${escapeHtml(complex.name)} <span class="muted small">${escapeHtml(complex.borough)}</span><br>${routes.map(routeBullet).join('')}</span>${action}</li>`;
+  return `<ul class="results">${matches.map((place) => {
+    const detail = place.kind === 'bus' ? `Bus · ${place.heading}` : place.complex.borough;
+    const action = favoriteOf(place) ? '<span class="muted small">saved</span>' : `<button data-action="add" data-place="${place.key}">Add</button>`;
+    return `<li><span>${escapeHtml(place.name)} <span class="muted small">${escapeHtml(detail)}</span><br>${routesOf(place).map(routeBullet).join('')}</span>${action}</li>`;
   }).join('') || '<li class="muted">No match</li>'}</ul>`;
 }
 
 function stationsView() {
   const list = state.favorites.map((favorite, index) => {
-    const complex = state.complexById.get(favorite.complex);
-    if (!complex) return '';
-    const toggles = complex.platforms.flatMap((platform) => ['N', 'S'].map((direction) => {
-      const key = `${platform.stop}${direction}`;
-      const label = direction === 'N' ? platform.north : platform.south;
-      const checked = favorite.hidden.includes(key) ? '' : 'checked';
-      return `<label class="toggle"><input type="checkbox" data-action="direction" data-index="${index}" data-key="${key}" ${checked}>${platform.routes.map(routeBullet).join('')} ${escapeHtml(label)}</label>`;
-    })).join('');
-    return `<li class="card"><div class="row"><h2>${escapeHtml(complex.name)}</h2><span>
+    const place = state.placeByKey.get(keyOf(favorite));
+    if (!place) return '';
+    const toggles = place.kind === 'bus' ? `<p class="small">${place.routes.map(routeBullet).join('')} ${escapeHtml(place.heading)}</p>`
+      : `<div class="toggles">${directionsOf(place).map(({ key, label, routes }) => `<label class="toggle"><input type="checkbox" data-action="direction" data-index="${index}" data-key="${key}" ${favorite.hidden.includes(key) ? '' : 'checked'}>${routes.map(routeBullet).join('')} ${escapeHtml(label)}</label>`).join('')}</div>`;
+    return `<li class="card"><div class="row"><h2>${escapeHtml(place.name)}</h2><span>
       <button data-action="up" data-index="${index}" ${index === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
       <button data-action="down" data-index="${index}" ${index === state.favorites.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
-      <button data-action="remove" data-index="${index}" aria-label="Remove">✕</button></span></div>
-      <div class="toggles">${toggles}</div></li>`;
+      <button data-action="remove" data-index="${index}" aria-label="Remove">✕</button></span></div>${toggles}</li>`;
   }).join('');
-  return `<h2>Your stations</h2>${list ? `<ul class="favorites">${list}</ul>` : '<p class="muted">None yet.</p>'}
-    <h2>Add a station</h2>
-    <div class="search"><input id="search" type="search" placeholder="Station name or line, e.g. union sq, 42, L" value="${escapeHtml(state.searchQuery)}" autocomplete="off"><button data-action="nearby">Near me</button></div>
-    <div id="results">${searchResults()}</div>`;
+  return `<h2>Add a station or bus stop</h2>
+    <div class="search"><input id="search" type="search" placeholder="Name or line, e.g. union sq, L, M15 14 st" value="${escapeHtml(state.searchQuery)}" autocomplete="off"></div>
+    <div id="results">${searchResults()}</div>
+    <h2>Saved</h2>${list ? `<ul class="favorites">${list}</ul>` : '<p class="muted">None yet.</p>'}
+    ${state.nearestFirst && list ? '<p class="muted small">"Nearest first" is on, so this order is only used when your location is unknown.</p>' : ''}
+    <p><a href="#about">How this app works</a></p>`;
 }
 
 function aboutView() {
-  const backgroundSync = 'periodicSync' in (self.ServiceWorkerRegistration?.prototype ?? {});
   return `<section class="card prose">
-    <h2>How it stays ahead of you</h2>
-    <p>The app always opens instantly from what is already on the phone. Each refresh downloads one small file covering all your stations: the next trains in each direction, every later stop of each of those trains, and alerts on your lines. Underground, countdowns keep running from the phone's clock, and tapping a train shows when it should reach your transfer.</p>
-    <p>It refreshes when you open the app or come back to it, every 30 s while it is on screen, and once more as you leave it. ${backgroundSync
-      ? 'On this browser, the installed app also refreshes in the background now and then; the browser decides how often (Chrome usually allows about once an hour at best).'
-      : 'This browser does not let web apps refresh in the background (iPhone never does), so open it for a second before heading down.'}</p>
+    <h2>How it works</h2>
+    <p>The app opens from what is already on the phone. Each refresh downloads one small file covering everything you saved: the next trains and buses, every later stop of each of them, and alerts on your lines. Underground, countdowns keep running from the phone's clock, and tapping a train shows when it should reach your transfer.</p>
+    <p><strong>It can't load anything while it's closed.</strong> It refreshes when you open it or come back to it, every 30 s while it is on screen, and sometimes once more as you leave it. So open it for a moment before you go into the station. (Android may also refresh it in the background, but too rarely to count on.)</p>
     <h2>Station Wi-Fi</h2>
-    <p>When the phone joins station Wi-Fi on its own, the Wi-Fi's sign-in page blocks the internet, even though cell service would work. So the app plans for the network to be gone once you reach the station: what you need is loaded on the way, while you are still on cell service, and stays usable for the whole ride.</p>
-    <p>While the sign-in page is in the way, a refresh gives up after ${FETCH_TIMEOUT_MS / 1000} s, refuses the sign-in page's redirect, and only replaces your snapshot with a response it can verify as ours, so the sign-in page can never wipe good data. It then tries again every minute, and right away when the phone reports it is back online.</p>
-    <p>A web app can't tell the phone to ignore that Wi-Fi. If it keeps cutting you off, turn off <em>Auto-Join</em> (iPhone) or <em>Auto-reconnect</em> (Android) for <em>TransitWirelessWiFi</em> in Wi-Fi settings; the phone then stays on cell service.</p>
+    <p>When the phone joins station Wi-Fi on its own, the Wi-Fi's sign-in page blocks the internet. A refresh then gives up after ${FETCH_TIMEOUT_MS / 1000} s and keeps what you had; it can never be replaced by the sign-in page. It tries again every minute, and right away when the phone reports it is back online.</p>
+    <p>If that Wi-Fi keeps cutting you off, turn off <em>Auto-Join</em> (iPhone) or <em>Auto-reconnect</em> (Android) for <em>TransitWirelessWiFi</em> in Wi-Fi settings; the phone then stays on cell service.</p>
+    <h2>Your location</h2>
+    <p>Used only for "Nearest first", Nearby and the map, and only after you allow it. It is never sent anywhere. The app does ask its own server for the stops it shows, which hints at where you are; the server doesn't log those requests. The map also comes from that server, not from a map company.</p>
+    <h2>Buses</h2>
+    <p>Bus times are predictions for buses already on their way or about to leave, so a quiet stop can show nothing. The stop list is updated with the app.</p>
     <h2>Install</h2>
     <p>iPhone: Share → Add to Home Screen. Android: menu → Install app.</p>
-    <p class="muted small">Data: MTA GTFS-realtime feeds. Your stations are stored on this phone only.</p>
+    <p class="muted small">Data: MTA, NYC Open Data. Map controls: Leaflet. Your saved stops are kept on this phone only.</p>
   </section>`;
 }
 
+// ---------- map ----------
+
+async function showMap() {
+  if (state.map) { state.map.shown(); return; }
+  if (state.mapLoading) return;
+  state.mapLoading = true;
+  state.mapError = null;
+  try {
+    const { createMap } = await import('./map.js');
+    const firstSaved = state.favorites.length ? state.placeByKey.get(keyOf(state.favorites[0])) : null;
+    state.map = await createMap({
+      element: document.getElementById('map'),
+      places: state.places,
+      center: currentPosition() ?? firstSaved,
+      onSelect: (key) => location.replace(`#map/${key}`),
+    });
+    if (currentPosition()) state.map.setPosition(currentPosition(), false);
+  } catch (error) {
+    console.error(error);
+    state.mapError = 'The map could not load. Check your connection and open it again.';
+  } finally {
+    state.mapLoading = false;
+    render();
+  }
+}
+
+function renderMap() {
+  const place = mapPlace();
+  state.map?.select(place?.key ?? null);
+  const note = state.mapError ? `<p class="card">${state.mapError}</p>` : state.positionError ? `<p class="card">${escapeHtml(state.positionError)}</p>` : '';
+  const position = currentPosition();
+  const scroll = mapCard.scrollTop;
+  mapCard.innerHTML = place
+    ? placeCard(place, { metres: position && distanceTo(place, position), limit: 3, showMapLink: false })
+    : note;
+  mapCard.scrollTop = scroll;
+}
+
+// ---------- rendering ----------
+
 function render() {
-  const [view, ...args] = (location.hash.slice(1) || 'board').split('/');
-  // Don't rebuild the stations page under the keyboard on timer ticks.
+  const [view, ...args] = route();
+  // Don't rebuild the edit page under the keyboard on timer ticks.
   if (view === 'stations' && document.getElementById('search') && render.lastView === 'stations') return;
   render.lastView = view;
   document.querySelectorAll('nav a').forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${view}`));
+  mapView.hidden = view !== 'map';
+  app.hidden = view === 'map';
+  if (view === 'map') { renderMap(); return; }
   const expanded = new Set([...app.querySelectorAll('details[open]')].map((details) => details.dataset.id));
   app.innerHTML = view === 'trip' ? tripView(...args)
+    : view === 'nearby' ? nearbyView()
     : view === 'alerts' ? alertsView()
     : view === 'stations' ? stationsView()
     : view === 'about' ? aboutView()
     : boardView();
   app.querySelectorAll('details').forEach((details) => { details.open = expanded.has(details.dataset.id); });
+}
+
+function enterView() {
+  render.lastView = null;
+  const [view] = route();
+  if (['board', 'nearby', 'map'].includes(view)) state.listHash = location.hash || '#board';
+  render();
+  if (view === 'map') {
+    mapView.style.setProperty('--header-height', `${document.querySelector('header').offsetHeight}px`);
+    showMap();
+  } else window.scrollTo(0, 0);
+  if (wantsPosition()) locate();
+  refreshView();
 }
 
 // ---------- actions ----------
@@ -288,29 +444,28 @@ async function saveFavorites(favorites) {
   registerBackgroundSync();
 }
 
-function nearestComplexes() {
-  if (!navigator.geolocation) return;
-  navigator.geolocation.getCurrentPosition(({ coords }) => {
-    const distance = (complex) => Math.min(...complex.platforms.map((platform) => {
-      const dy = platform.lat - coords.latitude, dx = (platform.lon - coords.longitude) * Math.cos(coords.latitude * Math.PI / 180);
-      return dx * dx + dy * dy;
-    }));
-    state.nearby = [...state.complexes].sort((left, right) => distance(left) - distance(right)).slice(0, 10);
-    document.getElementById('results').innerHTML = searchResults();
-  }, () => { document.getElementById('results').innerHTML = '<p class="muted">Location unavailable.</p>'; }, { timeout: 10000, maximumAge: 300000 });
-}
-
-app.addEventListener('click', async (event) => {
+document.addEventListener('click', async (event) => {
   const target = event.target.closest('[data-action]');
   if (!target || target.type === 'checkbox') return;
   const index = Number(target.dataset.index);
   const favorites = [...state.favorites];
-  switch (target.dataset.action) {
-    case 'refresh': state.failures = 0; refreshNow(); return;
-    case 'nearby': nearestComplexes(); return;
-    case 'add': {
-      const complex = state.complexById.get(target.dataset.complex);
-      favorites.push({ complex: complex.id, stations: complex.platforms.map((platform) => platform.stop), hidden: [] });
+  const place = state.placeByKey.get(target.dataset.place);
+  const { action } = target.dataset;
+  switch (action) {
+    case 'refresh': viewLoader().retryNow(); return;
+    case 'locate': locate({ recenter: route()[0] === 'map', exact: true }); return;
+    case 'close-card': location.replace('#map'); return;
+    case 'nearby-kind': state.nearbyKind = target.dataset.kind; render(); refreshView(); return;
+    case 'nearest-first':
+      state.nearestFirst = !state.nearestFirst;
+      localStorage.setItem(ORDER_KEY, state.nearestFirst ? 'near' : 'mine');
+      render();
+      if (state.nearestFirst) locate({ exact: true });
+      return;
+    case 'add': favorites.push(favoriteFor(place)); break;
+    case 'toggle': {
+      const at = favorites.findIndex((favorite) => keyOf(favorite) === place.key);
+      if (at < 0) favorites.push(favoriteFor(place)); else favorites.splice(at, 1);
       break;
     }
     case 'remove': favorites.splice(index, 1); break;
@@ -318,13 +473,14 @@ app.addEventListener('click', async (event) => {
     case 'down': [favorites[index + 1], favorites[index]] = [favorites[index], favorites[index + 1]]; break;
     default: return;
   }
+  const added = favorites.length > state.favorites.length;
   await saveFavorites(favorites);
   render.lastView = null;
   render();
-  if (target.dataset.action === 'add') refreshNow();
+  if (added) saved.run(); // so it is on the phone even if you leave right now
 });
 
-app.addEventListener('change', async (event) => {
+document.addEventListener('change', async (event) => {
   const target = event.target;
   if (target.dataset.action !== 'direction') return;
   const index = Number(target.dataset.index);
@@ -333,14 +489,13 @@ app.addEventListener('change', async (event) => {
   await saveFavorites(state.favorites.map((item, position) => (position === index ? { ...item, hidden } : item)));
 });
 
-app.addEventListener('input', (event) => {
+document.addEventListener('input', (event) => {
   if (event.target.id !== 'search') return;
   state.searchQuery = event.target.value;
-  state.nearby = null;
   document.getElementById('results').innerHTML = searchResults();
 });
 
-window.addEventListener('hashchange', () => { render.lastView = null; render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', enterView);
 
 // ---------- startup ----------
 
@@ -358,20 +513,24 @@ async function registerBackgroundSync() {
 async function start() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   navigator.storage?.persist?.();
-  const [complexes, favorites, snapshot] = await Promise.all([
-    fetch('data/stations.json').then((response) => response.json()),
-    readFavorites(),
-    readSnapshot(),
+  const json = (name) => fetch(name).then((response) => response.json());
+  const [complexes, busStops, favorites, savedSnapshot, nearbySnapshot] = await Promise.all([
+    json('data/stations.json'), json('data/bus-stops.json'), readFavorites(), readSnapshot(), readNearby(),
   ]);
-  state.complexes = complexes;
-  state.complexById = new Map(complexes.map((complex) => [complex.id, complex]));
+  state.places = [...complexes.map(subwayPlace), ...busStops.map(busPlace)];
+  state.placeByKey = new Map(state.places.map((place) => [place.key, place]));
   state.platformByStop = new Map(complexes.flatMap((complex) => complex.platforms.map((platform) => [platform.stop, platform])));
   state.favorites = favorites;
-  state.snapshot = snapshot;
-  render();
-  setInterval(() => { if (document.visibilityState === 'visible') render(); }, 15000);
+  saved.snapshot = savedSnapshot;
+  nearby.snapshot = nearbySnapshot;
+  try { state.position = JSON.parse(localStorage.getItem(POSITION_KEY)); } catch { /* unreadable: ask again */ }
+  enterView();
+  setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    render();
+    if (wantsPosition() && nowSec() - (state.position?.at ?? 0) > 60) locate();
+  }, 15000);
   registerBackgroundSync();
-  refreshNow();
 }
 
 start();

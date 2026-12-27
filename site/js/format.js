@@ -25,13 +25,25 @@ export const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => E
 
 // Feed route ids -> what the bullet shows. X routes are the diamond expresses.
 const LABELS = { GS: 'S', FS: 'S', H: 'S', SI: 'SIR', SIR: 'SIR', '6X': '6', '7X': '7', FX: 'F' };
+// Bus routes are letters then digits (M15, BX12+); no subway route is.
+const isBus = (route) => /^[A-Z]+\d/.test(route);
+const busLabel = (route) => route.replace(/^([A-Z]+)0+(?=\d)/, '$1').replace(/^BX/, 'Bx').replace(/\+$/, '-SBS');
+
 export function routeBullet(route) {
+  if (isBus(route)) return `<span class="bullet bus">${escapeHtml(busLabel(route))}</span>`;
   const label = LABELS[route] ?? route;
   const diamond = /X$/.test(route) ? ' diamond' : '';
   return `<span class="bullet${diamond}" data-route="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
 }
 
-// MTA alert text writes route bullets as [A], [SIR], [accessibility icon]…
+// MTA alert text writes route bullets as [A], [SIR], [M15-SBS], [accessibility icon]…
 export function alertText(text) {
-  return escapeHtml(text).replace(/\[([A-Z0-9]{1,3})\]/g, (_, route) => routeBullet(route));
+  return escapeHtml(text).replace(/\[([A-Z0-9]{1,3}|[A-Z][A-Za-z]{0,2}\d{1,3}[A-Z]?(?:\+|-SBS)?)\]/g,
+    (_, route) => routeBullet(route.toUpperCase().replace(/-SBS$/, '+')));
+}
+
+const METRES_PER_MILE = 1609.34;
+export function distanceText(metres) {
+  const miles = metres / METRES_PER_MILE;
+  return miles < 0.1 ? `${Math.max(50, Math.round(metres * 3.28084 / 50) * 50)} ft` : `${miles.toFixed(1)} mi`;
 }
