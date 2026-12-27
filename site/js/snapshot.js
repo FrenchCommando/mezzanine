@@ -28,11 +28,16 @@ self.Mezzanine = (() => {
   const isBoard = (value) => value && value.v === 1 && typeof value.now === 'number'
     && value.platforms && typeof value.platforms === 'object' && Array.isArray(value.trips);
 
-  async function fetchBoard({ stations, buses }, timeoutMs) {
+  // What one request can ask for: the server's parameter names, also used as the
+  // fields of a stops object and of a stored snapshot.
+  const KINDS = ['stations', 'buses', 'rail', 'bikes'];
+
+  async function fetchBoard(stops, timeoutMs) {
+    const query = KINDS.filter((kind) => stops[kind].length).map((kind) => `${kind}=${stops[kind].join(',')}`).join('&');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetch(`${self.registration?.scope ?? ''}api/board?stations=${stations.join(',')}&buses=${buses.join(',')}`, {
+      const response = await fetch(`${self.registration?.scope ?? ''}api/board?${query}`, {
         cache: 'no-store', redirect: 'error', credentials: 'omit', signal: controller.signal,
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -47,16 +52,16 @@ self.Mezzanine = (() => {
     }
   }
 
-  // Stop ids for a favorites list: every platform of every chosen complex, and
-  // bus stops. A favorite is { complex, stations, hidden } or { bus, hidden }.
-  const stopsOf = (favorites) => ({
-    stations: [...new Set(favorites.flatMap((favorite) => favorite.stations ?? []))].sort(),
-    buses: [...new Set(favorites.flatMap((favorite) => favorite.bus ?? []))].sort(),
-  });
+  // Stop ids for a favorites list, by kind. A favorite is { complex, stations,
+  // hidden } (every platform of a subway complex), { bus, hidden },
+  // { rail, hidden } or { dock, hidden }.
+  const FIELDS = { stations: 'stations', buses: 'bus', rail: 'rail', bikes: 'dock' };
+  const stopsOf = (favorites) => Object.fromEntries(KINDS.map((kind) => (
+    [kind, [...new Set(favorites.flatMap((favorite) => favorite[FIELDS[kind]] ?? []))].sort()])));
 
-  // Fetches a snapshot for { stations, buses }; the caller decides if it's kept.
+  // Fetches a snapshot for what stopsOf returns; the caller decides if it's kept.
   async function load(stops, timeoutMs) {
-    if (!stops.stations.length && !stops.buses.length) return null;
+    if (!KINDS.some((kind) => stops[kind].length)) return null;
     const board = await fetchBoard(stops, timeoutMs);
     return { fetchedAt: Date.now(), ...stops, board };
   }
@@ -69,6 +74,7 @@ self.Mezzanine = (() => {
 
   return {
     DATA_CACHE,
+    KINDS,
     readFavorites: async () => (await readJson(FAVORITES_KEY)) ?? [],
     writeFavorites: (favorites) => writeJson(FAVORITES_KEY, favorites),
     readSnapshot: () => readJson(SNAPSHOT_KEY),

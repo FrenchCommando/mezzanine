@@ -6,16 +6,20 @@
 export const HORIZON = 90 * 60;        // trains further out than this are left out
 export const PER_PLATFORM = 8;         // next N trains per platform direction
 export const PER_BUS_STOP = 5;
+// Commuter trains are hours apart at some stations. Both directions share a list.
+export const RAIL_HORIZON = 3 * 3600;
+export const PER_RAIL_STOP = 20;
 export const ALERT_LOOKAHEAD = 36 * 3600; // planned work starting within this window
 const DEPARTED_GRACE = 30;             // keep a train ~30 s after its predicted time
 const DESCRIPTION_MAX = 1500;
 
 // Realtime stop ids are station id + N/S ("127N"); station ids are 3 characters.
 const stationOf = (stopId) => stopId.slice(0, 3);
-// Bus stop ids are 6 digits and already name one side of the street.
-const busStopOf = (stopId) => stopId;
+// Bus stop ids already name one side of the street, and railroads give no side.
+const wholeId = (stopId) => stopId;
 
-export function buildArrivals({ trips, stations, now, placeOf = stationOf, perPlatform = PER_PLATFORM }) {
+// `departures`: leave out trains that end at the stop, nobody can board them.
+export function buildArrivals({ trips, stations, now, placeOf = stationOf, perPlatform = PER_PLATFORM, horizon = HORIZON, departures = false }) {
   const wanted = new Set(stations);
   const platforms = {};
   const kept = [];
@@ -25,10 +29,11 @@ export function buildArrivals({ trips, stations, now, placeOf = stationOf, perPl
     if (first < 0) continue;
     const remaining = trip.stops.slice(first);
     for (const stop of remaining) {
-      if (!wanted.has(placeOf(stop.stop)) || stop.time < now - DEPARTED_GRACE || stop.time > now + HORIZON) continue;
+      if (!wanted.has(placeOf(stop.stop)) || stop.time < now - DEPARTED_GRACE || stop.time > now + horizon) continue;
+      if (departures && stop === remaining.at(-1)) continue;
       if (!tripIndex.has(trip)) {
         tripIndex.set(trip, kept.length);
-        kept.push({ id: trip.tripId, route: trip.routeId, stops: remaining.map((later) => [later.stop, later.time]) });
+        kept.push({ id: trip.tripId, route: trip.routeId, stops: remaining.map((later) => (later.track ? [later.stop, later.time, later.track] : [later.stop, later.time])) });
       }
       (platforms[stop.stop] ??= []).push([tripIndex.get(trip), stop.time]);
     }
@@ -83,20 +88,25 @@ function sortAlerts(alerts, now) {
   return alerts.sort((left, right) => Number(activeNow(right)) - Number(activeNow(left)) || left.start - right.start);
 }
 
-// Buses, in the same shape; their trips are numbered after the subway's.
-function addBuses(board, { busFeed, busAlertsFeed, buses, busRoutes, now }) {
-  const { platforms, trips } = buildArrivals({ trips: busFeed.trips, stations: buses, now, placeOf: busStopOf, perPlatform: PER_BUS_STOP });
+// Buses or commuter trains, in the same shape; their trips are numbered after
+// the ones already on the board.
+function addTrips(board, { feed, alertsFeed, stops, stopRoutes, now, ...limits }) {
+  const { platforms, trips } = buildArrivals({ trips: feed.trips, stations: stops, now, placeOf: wholeId, ...limits });
   const offset = board.trips.length;
   for (const [stop, list] of Object.entries(platforms)) board.platforms[stop] = list.map(([index, time]) => [index + offset, time]);
   board.trips.push(...trips);
-  board.busTime = busFeed.timestamp;
-  if (!busAlertsFeed) return;
-  const routes = new Set([...buses.flatMap((stop) => busRoutes.get(stop) ?? []), ...trips.map((trip) => trip.route)]);
-  const alerts = buildAlerts({ alerts: busAlertsFeed.alerts, routes, stations: buses, now, placeOf: busStopOf });
+  if (!alertsFeed) return;
+  const routes = new Set([...stops.flatMap((stop) => stopRoutes.get(stop) ?? []), ...trips.map((trip) => trip.route)]);
+  const alerts = buildAlerts({ alerts: alertsFeed.alerts, routes, stations: stops, now, placeOf: wholeId });
   board.alerts = sortAlerts([...(board.alerts ?? []), ...alerts], now);
 }
 
-export function buildBoard({ feeds, alertsFeed, stations, stationRoutes, now, buses = [], busFeed = null, busAlertsFeed = null, busRoutes = new Map() }) {
+// `rail`: [{ railroad, stops, feed, alertsFeed }], one per railroad asked for.
+export function buildBoard({
+  feeds, alertsFeed, stations, stationRoutes, now,
+  buses = [], busFeed = null, busAlertsFeed = null, busRoutes = new Map(),
+  rail = [], railRoutes = new Map(), bikes = [], docksFeed = null,
+}) {
   const trips = feeds.flatMap((feed) => feed.trips);
   const { platforms, trips: keptTrips } = buildArrivals({ trips, stations, now });
   const routes = new Set(stations.flatMap((station) => stationRoutes.get(station) ?? []));
@@ -106,11 +116,18 @@ export function buildBoard({ feeds, alertsFeed, stations, stationRoutes, now, bu
     v: 1,
     now,
     feedTime: feedTimes.length ? Math.min(...feedTimes) : 0,
-    busTime: 0, // stays 0 when buses were asked for but their feed is down
+    // These stay 0 when they were asked for but their feed is down.
+    busTime: busFeed?.timestamp ?? 0,
+    railTimes: Object.fromEntries(rail.map(({ railroad, feed }) => [railroad, feed?.timestamp ?? 0])),
+    bikeTime: docksFeed?.timestamp ?? 0,
     platforms,
     trips: keptTrips,
     alerts: alertsFeed ? buildAlerts({ alerts: alertsFeed.alerts, routes, stations, now }) : null,
   };
-  if (buses.length && busFeed) addBuses(board, { busFeed, busAlertsFeed, buses, busRoutes, now });
+  if (buses.length && busFeed) addTrips(board, { feed: busFeed, alertsFeed: busAlertsFeed, stops: buses, stopRoutes: busRoutes, now, perPlatform: PER_BUS_STOP });
+  for (const { stops, feed, alertsFeed: railAlertsFeed } of rail) {
+    if (feed) addTrips(board, { feed, alertsFeed: railAlertsFeed, stops, stopRoutes: railRoutes, now, perPlatform: PER_RAIL_STOP, horizon: RAIL_HORIZON, departures: true });
+  }
+  board.docks = Object.fromEntries(bikes.flatMap((id) => (docksFeed?.docks.has(id) ? [[id, docksFeed.docks.get(id)]] : [])));
   return board;
 }

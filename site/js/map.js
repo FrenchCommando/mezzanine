@@ -2,13 +2,15 @@
 // and served by our own server, so no map company learns where you look.
 // Leaflet (vendored) handles panning, zooming and markers.
 import { escapeHtml, routeBullet } from './format.js';
-import { routesOf } from './places.js';
+import { isUsable, routesOf } from './places.js';
 
 const TILE_ZOOM = 14, TILE_UNITS = 4096; // same as scripts/geo.mjs
 const TILE_PX = 256;
-const STREETS_FROM = 14, STATIONS_FROM = 12, BULLETS_FROM = 14, NAMES_FROM = 15, BUSES_FROM = 16;
+const STREETS_FROM = 14, BULLETS_FROM = 14, NAMES_FROM = 15;
+const PINS_FROM = { rail: 10, subway: 12, bus: 16, bike: 16 };
+const isStation = (place) => place.kind === 'subway' || place.kind === 'rail';
 const TIMES_SQ = [40.7553, -73.9875];
-const BOUNDS = [[40.45, -74.35], [40.98, -73.6]];
+const BOUNDS = [[40.4, -74.6], [41.95, -71.8]]; // Montauk to Wassaic
 
 function loadLeaflet() {
   return new Promise((resolve, reject) => {
@@ -45,7 +47,7 @@ function trace(context, points, scale, left, top) {
 
 function readPalette(routes) {
   const style = getComputedStyle(document.documentElement);
-  const palette = Object.fromEntries(['water', 'land', 'park', 'street', 'street-edge', 'highway', 'path', 'street-name']
+  const palette = Object.fromEntries(['water', 'region', 'land', 'park', 'street', 'street-edge', 'highway', 'path', 'street-name']
     .map((name) => [name, style.getPropertyValue(`--${name}`).trim()]));
   // Line colors come from the bullets' own CSS, so they can't drift apart.
   const probe = document.createElement('div');
@@ -93,6 +95,7 @@ function drawNames(context, streets, scale, left, top) {
 
 function createBaseLayer(L, mapData) {
   const shapes = {
+    region: mapData.region.map(unpack), // coarse land around the city
     land: mapData.land.map(unpack),
     parks: mapData.parks.map(unpack),
     lines: mapData.lines.map(([route, packed]) => ({ route, ...unpack(packed) })),
@@ -124,7 +127,7 @@ function createBaseLayer(L, mapData) {
 
     context.fillStyle = palette.water;
     context.fillRect(0, 0, TILE_PX, TILE_PX);
-    for (const [name, color] of [['land', palette.land], ['parks', palette.park]]) {
+    for (const [name, color] of [['region', palette.region], ['land', palette.land], ['parks', palette.park]]) {
       context.beginPath();
       for (const shape of shapes[name]) if (near(shape)) { trace(context, shape.points, scale, left, top); context.closePath(); }
       context.fillStyle = color;
@@ -182,15 +185,15 @@ function createBaseLayer(L, mapData) {
       return canvas;
     },
   });
-  const layer = new BaseLayer({ bounds: BOUNDS, attribution: 'NYC Open Data, MTA' });
+  const layer = new BaseLayer({ bounds: BOUNDS, attribution: 'NYC Open Data, MTA, US Census' });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { palette = readPalette(routes); layer.redraw(); });
   return layer;
 }
 
 function pinHtml(place, zoom) {
-  if (place.kind === 'bus' || zoom < BULLETS_FROM) return '<span class="dot"></span>';
+  if (!isStation(place) || zoom < BULLETS_FROM) return '<span class="dot"></span>';
   const name = zoom >= NAMES_FROM ? `<span class="name">${escapeHtml(place.name)}</span>` : '';
-  return `<span class="label"><span class="bullets">${routesOf(place).map(routeBullet).join('')}</span>${name}</span>`;
+  return `<span class="label"><span class="bullets">${(place.kind === 'rail' ? [place.railroad] : routesOf(place)).map(routeBullet).join('')}</span>${name}</span>`;
 }
 
 // Builds the map once. Returns the few controls app.js needs.
@@ -199,7 +202,7 @@ export async function createMap({ element, places, center, onSelect }) {
     self.L ?? loadLeaflet(),
     fetch('data/map.json').then((response) => response.json()),
   ]);
-  const map = L.map(element, { minZoom: 10, maxZoom: 18, maxBounds: BOUNDS, maxBoundsViscosity: 0.8, zoomControl: false });
+  const map = L.map(element, { minZoom: 9, maxZoom: 18, maxBounds: BOUNDS, maxBoundsViscosity: 0.8, zoomControl: false });
   map.attributionControl.setPrefix(false).setPosition('topleft');
   L.control.zoom({ position: 'topleft' }).addTo(map);
   map.setView(center ? [center.lat, center.lon] : TIMES_SQ, 16);
@@ -212,20 +215,20 @@ export async function createMap({ element, places, center, onSelect }) {
   function updatePins() {
     const zoom = map.getZoom(), view = map.getBounds().pad(0.2);
     const visible = places.filter((place) => place.key === selected
-      || (zoom >= (place.kind === 'bus' ? BUSES_FROM : STATIONS_FROM) && routesOf(place).length && view.contains([place.lat, place.lon])));
+      || (zoom >= PINS_FROM[place.kind] && isUsable(place) && view.contains([place.lat, place.lon])));
     const keep = new Set(visible.map((place) => place.key));
     for (const [key, { marker }] of pins) if (!keep.has(key)) { marker.remove(); pins.delete(key); }
     for (const place of visible) {
       const html = pinHtml(place, zoom);
-      const className = `pin ${place.kind === 'bus' ? 'stop' : 'station'}${place.key === selected ? ' selected' : ''}`;
+      const className = `pin ${isStation(place) ? 'station' : 'stop'} ${place.kind}${place.key === selected ? ' selected' : ''}`;
       const signature = className + html;
       const existing = pins.get(place.key);
       if (existing?.signature === signature) continue;
       existing?.marker.remove();
-      const size = place.kind === 'subway' && zoom >= BULLETS_FROM ? [110, 44] : [28, 28];
+      const size = isStation(place) && zoom >= BULLETS_FROM ? [110, 44] : [28, 28];
       const marker = L.marker([place.lat, place.lon], {
         icon: L.divIcon({ className, html, iconSize: size }),
-        title: place.name, alt: place.name, zIndexOffset: place.kind === 'subway' ? 500 : 0,
+        title: place.name, alt: place.name, zIndexOffset: isStation(place) ? 500 : 0,
       }).on('click', () => onSelect(place.key)).addTo(map);
       pins.set(place.key, { marker, signature });
     }

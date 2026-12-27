@@ -1,7 +1,7 @@
 {
   "name": "Mezzanine — your trains, before you need them",
   "short_name": "Mezzanine",
-  "description": "NYC subway arrivals for your stations, already on your phone when you get underground.",
+  "description": "NYC subway, commuter train and bus arrivals and Citi Bike docks, already on your phone when you get underground.",
   "id": "/",
   "start_url": "/#board",
   "scope": "/",

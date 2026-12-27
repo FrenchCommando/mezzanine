@@ -7,7 +7,7 @@ export function createLoader({ wanted, fetchSnapshot, onChange }) {
   const loader = { snapshot: null, loading: false, lastError: null };
   let failures = 0, again = false, timer = null;
 
-  const hasWork = () => { const stops = wanted(); return Boolean(stops && stops.stations.length + stops.buses.length); };
+  const hasWork = () => { const stops = wanted(); return Boolean(stops && Object.values(stops).some((ids) => ids.length)); };
 
   // Every 30 s while wanted and on screen, 60 s after a failure.
   loader.schedule = () => {
@@ -45,10 +45,9 @@ export function createLoader({ wanted, fetchSnapshot, onChange }) {
 
   loader.age = () => (loader.snapshot ? (Date.now() - loader.snapshot.fetchedAt) / 1000 : Infinity);
   // Does the snapshot answer for all of these stops?
-  loader.covers = ({ stations = [], buses = [] }) => {
+  loader.covers = (stops) => {
     if (!loader.snapshot) return false;
-    const loaded = new Set([...loader.snapshot.stations, ...(loader.snapshot.buses ?? [])]);
-    return [...stations, ...buses].every((stop) => loaded.has(stop));
+    return Object.entries(stops).every(([kind, ids]) => ids.every((id) => loader.snapshot[kind]?.includes(id)));
   };
   return loader;
 }

@@ -1,8 +1,11 @@
-// Builds the bus stop list and the map from public data (npm run geo):
+// Builds the stop lists and the map from public data (npm run geo):
 //   site/data/bus-stops.json   every MTA bus stop in service
-//   site/data/map.json         land, parks, subway lines (ships with the app)
+//   site/data/rail.json        LIRR and Metro-North stations
+//   site/data/docks.json       Citi Bike docks
+//   site/data/map.json         land, parks, train lines (ships with the app)
 //   server/map/streets.json    streets, cut into tiles the server hands out
-// Rerun when bus routes change (the MTA revises them about 4 times a year).
+// Rerun when bus routes change (the MTA revises them about 4 times a year) and
+// to pick up new Citi Bike docks.
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +14,12 @@ import { inflateRawSync } from 'node:zlib';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const STATE = 'https://data.ny.gov/resource/';
 const CITY = 'https://data.cityofnewyork.us/resource/';
-const SUBWAY_GTFS = 'https://rrgtfsfeeds.s3.amazonaws.com/gtfs_subway.zip';
+const GTFS = 'https://rrgtfsfeeds.s3.amazonaws.com/';
+const DOCKS = 'https://gbfs.citibikenyc.com/gbfs/en/station_information.json';
+// Land outside the city, for the suburban stations and New Jersey's docks.
+const COUNTIES = 'https://tigerweb.geo.census.gov/arcgis/rest/services/Generalized_ACS2023/State_County/MapServer/11/query';
+const AROUND = [-74.7, 40.3, -71.7, 42];
+const CITY_COUNTIES = ['36005', '36047', '36061', '36081', '36085'];
 
 // Map coordinates: Web Mercator at zoom 14, 4096 units per tile (about 0.45 m
 // here), so a tile's streets are small integers. map.js uses the same constants.
@@ -151,16 +159,37 @@ function unzip(zip, names) {
   return files;
 }
 
-function subwayLines({ 'trips.txt': trips, 'shapes.txt': shapes }) {
+// GTFS tables. Columns come in a different order from each agency, some quoted.
+export function parseCsv(text) {
+  const cells = (line) => (line.includes('"')
+    ? [...line.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map(([, quoted, plain]) => quoted?.replaceAll('""', '"') ?? plain)
+    : line.split(','));
+  const [header, ...lines] = text.replace(/^\ufeff/, '').trim().split(/\r?\n/);
+  const names = cells(header);
+  return lines.map((line) => { const row = cells(line); return Object.fromEntries(names.map((name, index) => [name, row[index] ?? ''])); });
+}
+
+// Stations of one commuter railroad: [id, name, lat, lon, routes], ids prefixed
+// as in server/feeds.mjs.
+export function buildRailStops(railroad, { stops, trips, stopTimes }) {
+  const routeOf = new Map(trips.map((trip) => [trip.trip_id, railroad + trip.route_id]));
+  const routes = new Map();
+  for (const { trip_id: trip, stop_id: stop } of stopTimes) (routes.get(stop) ?? routes.set(stop, new Set()).get(stop)).add(routeOf.get(trip));
+  const byNumber = (left, right) => left.localeCompare(right, 'en', { numeric: true });
+  return stops.filter((stop) => stop.location_type !== '1').map((stop) => [
+    railroad + stop.stop_id, stop.stop_name, Number(Number(stop.stop_lat).toFixed(5)), Number(Number(stop.stop_lon).toFixed(5)),
+    [...routes.get(stop.stop_id) ?? []].filter(Boolean).sort(byNumber),
+  ]).sort(([, left], [, right]) => left.localeCompare(right));
+}
+
+function trainLines({ trips, shapes }, prefix = '') {
   const points = new Map();
-  for (const row of shapes.trim().split(/\r?\n/).slice(1)) {
-    const [id, sequence, lat, lon] = row.split(',');
+  for (const { shape_id: id, shape_pt_sequence: sequence, shape_pt_lat: lat, shape_pt_lon: lon } of shapes) {
     (points.get(id) ?? points.set(id, []).get(id))[Number(sequence)] = [Number(lon), Number(lat)];
   }
   const uses = new Map();
-  for (const row of trips.trim().split(/\r?\n/).slice(1)) {
-    const cells = row.split(','), route = cells[0], shape = cells.at(-1);
-    if (points.has(shape)) uses.set(`${route}|${shape}`, (uses.get(`${route}|${shape}`) ?? 0) + 1);
+  for (const { route_id: route, shape_id: shape } of trips) {
+    if (points.has(shape)) uses.set(`${prefix}${route}|${shape}`, (uses.get(`${prefix}${route}|${shape}`) ?? 0) + 1);
   }
   // Per route: the most used path, then any other that adds new track (branches).
   const covered = new Map(), lines = [];
@@ -211,13 +240,30 @@ function streetTiles(rows) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [busRows, streets, boroughs, parks, subwayZip] = await Promise.all([
+  const gtfs = async (name, tables) => {
+    const files = unzip(Buffer.from(await (await download(`${GTFS}${name}.zip`)).arrayBuffer()), tables.map((table) => `${table}.txt`));
+    return tables.map((table) => parseCsv(files[`${table}.txt`]));
+  };
+  const railroad = async (name) => {
+    const [stops, trips, stopTimes, shapes] = await gtfs(`gtfs${name}`, ['stops', 'trips', 'stop_times', 'shapes']);
+    return { stops: buildRailStops(name, { stops, trips, stopTimes }), lines: trainLines({ trips, shapes }, name) };
+  };
+  const counties = new URLSearchParams({
+    f: 'geojson', where: `GEOID NOT IN ('${CITY_COUNTIES.join("','")}')`, outFields: 'GEOID', outSR: '4326',
+    geometry: AROUND.join(','), geometryType: 'esriGeometryEnvelope', inSR: '4326', spatialRel: 'esriSpatialRelIntersects',
+  });
+  const [busRows, streets, boroughs, parks, [subwayTrips, subwayShapes], lirr, mnr, docks, region] = await Promise.all([
     query(STATE, '2ucp-7wg5', "select stop_id,stop_name,direction,route_id,latitude,longitude,boarding where in_effect='true' order by stop_id,route_id limit 100000"),
     query(CITY, 'inkn-q76z', "select the_geom,full_street_name,rw_type where status='2' and rw_type in ('1','2','3','6','9') order by physicalid limit 300000"),
     query(CITY, 'gthc-hcne', 'select the_geom limit 100'),
     query(CITY, 'enfh-gkve', 'select multipolygon limit 50000'),
-    download(SUBWAY_GTFS).then(async (response) => Buffer.from(await response.arrayBuffer())),
+    gtfs('gtfs_subway', ['trips', 'shapes']),
+    railroad('lirr'),
+    railroad('mnr'),
+    download(DOCKS).then((response) => response.json()),
+    download(`${COUNTIES}?${counties}`).then((response) => response.json()),
   ]);
+  if (!region.features?.length || !docks.data?.stations.length) throw new Error('counties or docks: empty answer');
   const save = (name, value) => {
     const text = `${JSON.stringify(value)}\n`;
     writeFileSync(`${root}${name}`, text);
@@ -226,11 +272,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   };
   mkdirSync(`${root}server/map`, { recursive: true });
   save('site/data/bus-stops.json', buildBusStops(busRows));
+  save('site/data/rail.json', [...lirr.stops, ...mnr.stops]);
+  save('site/data/docks.json', docks.data.stations.map((dock) => [dock.station_id, dock.name, Number(dock.lat.toFixed(5)), Number(dock.lon.toFixed(5))])
+    .sort(([, left], [, right]) => left.localeCompare(right)));
   const streetsVersion = save('server/map/streets.json', streetTiles(streets));
   save('site/data/map.json', {
     streetsVersion,
+    region: region.features.flatMap(({ geometry }) => rings(geometry.type === 'Polygon' ? { coordinates: [geometry.coordinates] } : geometry, 150, 200000)),
     land: boroughs.flatMap((row) => rings(row.the_geom, 30, 5000)),
     parks: parks.flatMap((row) => (row.multipolygon ? rings(row.multipolygon, 25, 20000) : [])),
-    lines: subwayLines(unzip(subwayZip, ['trips.txt', 'shapes.txt'])),
+    lines: [...trainLines({ trips: subwayTrips, shapes: subwayShapes }), ...lirr.lines, ...mnr.lines],
   });
 }

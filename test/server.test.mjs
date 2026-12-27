@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { decodeFeed } from '../server/gtfsrt.mjs';
 import { buildAlerts, buildArrivals, buildBoard, HORIZON, PER_PLATFORM } from '../server/board.mjs';
-import { createFeedCache, TRAIN_FEEDS } from '../server/feeds.mjs';
+import { createFeedCache, decodeDocks, prefixRail, TRAIN_FEEDS } from '../server/feeds.mjs';
 import { createApp } from '../server/main.mjs';
 import { currentBlock, render, siteFiles } from '../scripts/precache.mjs';
 
@@ -45,6 +45,17 @@ test('decodes alerts, preferring plain English text', () => {
   assert.equal(decoded.type, 'Delays');
   assert.deepEqual([...decoded.routes], ['A']);
   assert.deepEqual(decoded.periods, [{ start: 10, end: 20 }]);
+});
+
+test('cancelled trains and skipped stops are left out, tracks are kept', () => {
+  const stop = (id, extra = []) => bytes(2, [...bytes(4, id), ...bytes(3, number(2, NOW)), ...extra]);
+  const trip = (id, relationship, stops) => bytes(2, [...bytes(1, id), ...bytes(3, [...bytes(1, [...bytes(1, id), ...number(4, relationship)]), ...stops])]);
+  const { trips } = decodeFeed(new Uint8Array([
+    ...trip('cancelled', 3, stop('1')),
+    ...trip('added', 1, [...stop('1', bytes(1005, bytes(1, '18'))), ...stop('2', number(5, 1)), ...stop('3')]),
+  ]));
+  assert.deepEqual(trips.map(({ tripId }) => tripId), ['added']);
+  assert.deepEqual(trips[0].stops.map(({ stop: id, track }) => [id, track]), [['1', '18'], ['3', '']]);
 });
 
 test('a truncated feed throws instead of returning partial data', () => {
@@ -153,6 +164,34 @@ test('buses: same shape, own stops, numbered after the trains, alerts merged', (
   assert.deepEqual(board.alerts.map(({ header }) => header), ['Southbound M15']);
 });
 
+test('rail: own ids, departures only, 3 hours ahead, track kept', () => {
+  const stop = (id, departure, track = '') => ({ stop: id, arrival: departure - 60, departure, time: departure - 60, track });
+  const feed = prefixRail({
+    timestamp: NOW, alerts: [{ id: 'a', type: '', header: 'x', description: '', routes: new Set(['1']), stops: new Set(), periods: [] }],
+    trips: [
+      { tripId: 'out', routeId: '1', stops: [stop('237', NOW + 9000, '18'), stop('102', NOW + 9900)] },
+      { tripId: 'ends-here', routeId: '1', stops: [stop('102', NOW + 60), stop('237', NOW + 1200)] },
+    ],
+  }, 'lirr');
+  const board = buildBoard({
+    feeds: [], alertsFeed: null, stations: [], stationRoutes: new Map(), now: NOW,
+    rail: [{ railroad: 'lirr', stops: ['lirr237'], feed, alertsFeed: feed }, { railroad: 'mnr', stops: ['mnr1'], feed: null, alertsFeed: null }],
+  });
+  assert.deepEqual(board.platforms, { lirr237: [[0, NOW + 9000]] });
+  assert.deepEqual(board.trips, [{ id: 'lirr-out', route: 'lirr1', stops: [['lirr237', NOW + 9000, '18'], ['lirr102', NOW + 9900]] }]);
+  assert.deepEqual(board.railTimes, { lirr: NOW, mnr: 0 });
+  assert.equal(board.alerts.length, 1);
+});
+
+test('docks: e-bikes counted apart, closed docks marked, unknown ones left out', () => {
+  const dock = { station_id: 'dock-1', num_bikes_available: 7, num_ebikes_available: 3, num_docks_available: 5, is_installed: 1, is_renting: 1, is_returning: 1 };
+  const stations = [dock, { ...dock, station_id: 'dock-2', is_renting: 0 }];
+  const docksFeed = decodeDocks(new TextEncoder().encode(JSON.stringify({ last_updated: NOW, data: { stations } })));
+  const board = buildBoard({ feeds: [], alertsFeed: null, stations: [], stationRoutes: new Map(), now: NOW, bikes: ['dock-1', 'dock-2', 'gone'], docksFeed });
+  assert.deepEqual(board.docks, { 'dock-1': [4, 3, 5, 1], 'dock-2': [4, 3, 5, 0] });
+  assert.equal(board.bikeTime, NOW);
+});
+
 test('server: buses alone work, trains survive a bus outage, tiles are served', async () => {
   const train = { timestamp: NOW, trips: [makeTrip('train-1', [['127N', NOW + 60]])] };
   const request = async (feedCache, url) => {
@@ -169,6 +208,10 @@ test('server: buses alone work, trains survive a bus outage, tiles are served', 
   assert.equal((await request(down, '/api/board?buses=127')).status, 400);
   const busOnly = { ...down, buses: async () => ({ timestamp: NOW, trips: [] }) };
   assert.equal((await request(busOnly, '/api/board?buses=401000')).status, 200);
+  const oneRailroad = { ...down, docks: async () => null, rail: async (railroad) => (railroad === 'mnr' ? { timestamp: NOW, trips: [] } : null), railAlerts: async () => null };
+  assert.equal((await request(oneRailroad, '/api/board?rail=lirr237')).status, 503);
+  assert.equal((await request(oneRailroad, '/api/board?rail=lirr237,mnr1&bikes=1927314940904608224')).status, 200);
+  assert.equal((await request(oneRailroad, '/api/board?rail=237')).status, 400);
   assert.ok(JSON.parse((await request(down, '/map/streets/4823-6160.json?v=x')).body).length > 10);
   assert.equal((await request(down, '/map/streets/1-1.json')).body, '[]');
 });

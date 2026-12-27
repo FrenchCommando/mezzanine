@@ -2,7 +2,7 @@
 // stored snapshots (js/snapshot.js, js/loader.js); the network only replaces them.
 import { age, alertText, clockTime, countdown, distanceText, escapeHtml, minutesAway, routeBullet } from './format.js';
 import { createLoader } from './loader.js';
-import { busPlace, byDistance, distanceTo, favoriteFor, keyOf, nearbyPlaces, routesOf, subwayPlace } from './places.js';
+import { busPlace, byDistance, distanceTo, dockPlace, favoriteFor, isInbound, isRailStop, isUsable, keyOf, nearbyPlaces, railPlace, routesOf, subwayPlace } from './places.js';
 
 const { readFavorites, writeFavorites, readSnapshot, readNearby, writeNearby, refresh, load, stopsOf } = self.Mezzanine;
 
@@ -32,7 +32,9 @@ const state = {
 const nowSec = () => Date.now() / 1000;
 const route = () => (location.hash.slice(1) || 'board').split('/');
 const isBusStop = (stopId) => /^\d{6}$/.test(stopId);
-const stopName = (stopId) => (isBusStop(stopId) ? state.placeByKey.get(`b${stopId}`)?.name : state.platformByStop.get(stopId.slice(0, 3))?.name) ?? stopId;
+// The bus stop or commuter station with this id; null for a subway platform.
+const wholePlace = (stopId) => state.placeByKey.get(isRailStop(stopId) ? `r${stopId}` : isBusStop(stopId) ? `b${stopId}` : '') ?? null;
+const stopName = (stopId) => wholePlace(stopId)?.name ?? state.platformByStop.get(stopId.slice(0, 3))?.name ?? stopId;
 const favoriteOf = (place) => state.favorites.find((favorite) => keyOf(favorite) === place.key);
 const stopsOfPlaces = (places) => stopsOf(places.map(favoriteFor));
 const currentPosition = () => (state.position && nowSec() - state.position.at < POSITION_FOR_S ? state.position : null);
@@ -49,14 +51,12 @@ function nearbyLists() {
   const position = currentPosition();
   if (!position) return null;
   const lists = nearbyPlaces(state.places, position);
-  if (state.nearbyKind === 'subway') lists.bus = [];
-  if (state.nearbyKind === 'bus') lists.subway = [];
-  return lists;
+  return state.nearbyKind === 'all' ? lists : { [state.nearbyKind]: lists[state.nearbyKind] };
 }
 const nearby = createLoader({
   wanted: () => {
     const lists = route()[0] === 'nearby' && nearbyLists();
-    return lists ? stopsOfPlaces([...lists.subway, ...lists.bus].map(({ place }) => place)) : null;
+    return lists ? stopsOfPlaces(Object.values(lists).flat().map(({ place }) => place)) : null;
   },
   fetchSnapshot: async (stops) => {
     const snapshot = await load(stops, FETCH_TIMEOUT_MS);
@@ -170,25 +170,52 @@ function statusBar(loader) {
   return `<div class="status ${tone}"><span>${text}</span><button data-action="refresh" ${loading ? 'disabled' : ''}>Refresh</button></div>`;
 }
 
-function arrivalRows(board, key, limit) {
+const trackText = (track) => (track ? ` <span class="muted small track">Track ${escapeHtml(track)}</span>` : '');
+
+function arrivalRows(board, key, limit, accept = () => true) {
   const now = nowSec();
-  return (board.platforms[key] ?? []).filter(([, time]) => time >= now - DEPARTED_GRACE_S).slice(0, limit).map(([tripIndex, time]) => {
+  return (board.platforms[key] ?? []).filter(([tripIndex, time]) => time >= now - DEPARTED_GRACE_S && accept(board.trips[tripIndex])).slice(0, limit).map(([tripIndex, time]) => {
     const trip = board.trips[tripIndex];
     const soon = minutesAway(time, now) <= 1 ? ' soon' : '';
-    return `<a class="train${soon}" href="#trip/${encodeURIComponent(trip.id)}/${key}">${routeBullet(trip.route)}<span class="dest">${escapeHtml(stopName(trip.stops.at(-1)[0]))}</span><span class="eta">${countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></a>`;
+    return `<a class="train${soon}" href="#trip/${encodeURIComponent(trip.id)}/${key}">${routeBullet(trip.route)}<span class="dest">${escapeHtml(stopName(trip.stops.at(-1)[0]))}${trackText(trip.stops.find(([stop]) => stop === key)?.[2])}</span><span class="eta">${countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></a>`;
   }).join('');
 }
 
-const directionsOf = (place) => place.complex.platforms.flatMap((platform) => [
+const RAIL_DIRECTIONS = [{ key: 'in', label: 'Inbound', routes: [] }, { key: 'out', label: 'Outbound', routes: [] }];
+const directionsOf = (place) => (place.kind === 'rail' ? RAIL_DIRECTIONS : place.complex.platforms.flatMap((platform) => [
   { key: `${platform.stop}N`, label: platform.north, routes: platform.routes },
   { key: `${platform.stop}S`, label: platform.south, routes: platform.routes },
-]);
+]));
 const heading = (label, routes) => `<h3>${escapeHtml(label)} <span class="muted">${routes.map(routeBullet).join('')}</span></h3>`;
+
+// Both directions share one list; the train's last stop tells them apart.
+function railTimes(place, board, { limit, hidden }) {
+  if (!board.railTimes?.[place.railroad]) return '<p class="muted small">The MTA feed for this railroad is not answering</p>';
+  const blocks = RAIL_DIRECTIONS.filter(({ key }) => !hidden.includes(key)).map(({ key, label }) => {
+    const rows = arrivalRows(board, place.stop, limit, (trip) => {
+      const destination = wholePlace(trip.stops.at(-1)[0]);
+      return (destination !== null && isInbound(place, destination)) === (key === 'in');
+    });
+    return rows && `<div class="direction">${heading(label, [])}${rows}</div>`;
+  }).join('');
+  return blocks || '<p class="muted small">No trains in the next 3 hours</p>';
+}
+
+function dockCounts(place, board) {
+  const dock = board.docks?.[place.dock];
+  if (!dock) return `<p class="muted small">${board.bikeTime ? 'This dock is not reporting' : 'Citi Bike is not answering'}</p>`;
+  const [bikes, electric, free, open] = dock;
+  if (!open) return '<p class="muted small">Closed right now</p>';
+  const count = (number, label) => `<span class="${number ? '' : 'none'}"><strong>${number}</strong> ${label}</span>`;
+  return `<div class="dock">${count(bikes, bikes === 1 ? 'bike' : 'bikes')}${count(electric, electric === 1 ? 'e-bike' : 'e-bikes')}${count(free, free === 1 ? 'free dock' : 'free docks')}</div>`;
+}
 
 // The live times of one place. `brief` leaves out directions with nothing due.
 function placeTimes(place, { limit, hidden = [], brief = false }) {
   const board = loaderFor(place)?.snapshot.board;
   if (!board) return `<p class="muted small">${viewLoader().loading ? 'Loading…' : 'Not loaded yet: comes with the next refresh.'}</p>`;
+  if (place.kind === 'rail') return railTimes(place, board, { limit, hidden });
+  if (place.kind === 'bike') return dockCounts(place, board);
   if (place.kind === 'bus') {
     const nothing = board.busTime ? 'No bus on its way right now' : 'The MTA bus feed is not answering';
     return `<div class="direction">${heading(place.heading, place.routes)}${arrivalRows(board, place.stop, limit) || `<p class="muted small">${nothing}</p>`}</div>`;
@@ -205,7 +232,8 @@ function placeCard(place, { metres = null, showMapLink = true, ...options }) {
   const isSaved = Boolean(favoriteOf(place));
   const distance = metres === null ? '' : `<span class="muted">${distanceText(metres)}</span>`;
   const mapLink = showMapLink ? `<a href="#map/${place.key}">Map</a>` : '<button data-action="close-card" aria-label="Close">✕</button>';
-  return `<section class="card" data-place="${place.key}"><div class="place-head"><h2>${escapeHtml(place.name)}</h2>
+  const owner = place.kind === 'rail' ? ` ${routeBullet(place.railroad)}` : place.kind === 'bike' ? ' <span class="muted small">Citi Bike</span>' : '';
+  return `<section class="card" data-place="${place.key}"><div class="place-head"><h2>${escapeHtml(place.name)}${owner}</h2>
     <span class="place-actions">${distance}${mapLink}<button class="star" data-action="toggle" data-place="${place.key}" aria-pressed="${isSaved}" aria-label="${isSaved ? 'Remove from saved' : 'Save'}">${isSaved ? '★' : '☆'}</button></span></div>
     ${placeTimes(place, options)}</section>`;
 }
@@ -216,7 +244,7 @@ const locationNote = () => (state.positionError ? `<p class="muted small">${esca
 
 function boardView() {
   if (!state.favorites.length) {
-    return `<section class="empty"><p>Save the stations and bus stops you use: home, work, transfers.</p><p>Every refresh downloads all of them at once, with each train's later stops, so they are already on your phone when you get underground.</p><p><a class="button" href="#nearby">See what's near me</a> <a class="button" href="#stations">Search</a></p></section>`;
+    return `<section class="empty"><p>Save the stations, bus stops and bike docks you use: home, work, transfers.</p><p>Every refresh downloads all of them at once, with each train's later stops, so they are already on your phone when you get underground.</p><p><a class="button" href="#nearby">See what's near me</a> <a class="button" href="#stations">Search</a></p></section>`;
   }
   const alerts = saved.snapshot?.board.alerts ?? [];
   const active = alerts.filter((alert) => alert.start <= nowSec()).length;
@@ -231,20 +259,22 @@ function boardView() {
     + ordered.map(({ place, metres }) => placeCard(place, { metres, limit: 4, hidden: favoriteOf(place).hidden })).join('');
 }
 
+const KIND_TITLES = { subway: 'Subway', rail: 'Rail', bus: 'Bus', bike: 'Citi Bike' };
+
 function nearbyView() {
   const lists = nearbyLists();
   if (!lists) {
-    return `<section class="empty"><p>See the subway stations and bus stops around you, closest first, with live times.</p>${locationNote()}
+    return `<section class="empty"><p>See the subway and commuter stations, bus stops and Citi Bike docks around you, closest first, live.</p>${locationNote()}
       <button data-action="locate" ${state.locating ? 'disabled' : ''}>Use my location</button>
       <p class="muted small">Your location stays on your phone. The app only asks its server for the stops nearby, and the server keeps no record of it.</p></section>`;
   }
-  const kinds = [['all', 'All'], ['subway', 'Subway'], ['bus', 'Bus']]
+  const kinds = [['all', 'All'], ...Object.entries(KIND_TITLES)]
     .map(([kind, label]) => `<button data-action="nearby-kind" data-kind="${kind}" aria-pressed="${state.nearbyKind === kind}">${label}</button>`).join('');
   const toolbar = `<div class="toolbar">${kinds}<button data-action="locate" ${state.locating ? 'disabled' : ''}>${state.locating ? 'Locating…' : 'Update location'}</button></div>${locationNote()}`;
-  const limit = state.nearbyKind === 'all' ? 1 : 2; // both kinds together: keep it short
+  const limit = state.nearbyKind === 'all' ? 1 : 2; // every kind together: keep it short
   const section = (title, list) => (list.length ? `<h2>${title}</h2>${list.map(({ place, metres }) => placeCard(place, { metres, limit, brief: true })).join('')}` : '');
-  const cards = section('Subway', lists.subway) + section('Bus', lists.bus);
-  return (cards ? statusBar(nearby) : '') + toolbar + (cards || '<p>There are no New York City stations near you.</p>');
+  const cards = Object.entries(lists).map(([kind, list]) => section(KIND_TITLES[kind], list)).join('');
+  return (cards ? statusBar(nearby) : '') + toolbar + (cards || (state.nearbyKind === 'all' ? '<p>There are no stations or stops near you.</p>' : `<p>No ${KIND_TITLES[state.nearbyKind]} close to you.</p>`));
 }
 
 // The train being looked at is saved on its own: once it has left your station,
@@ -273,12 +303,11 @@ function tripView(encodedId, fromKey) {
   const { trip } = opened;
   const now = nowSec();
   const start = Math.max(0, trip.stops.findIndex(([stop]) => stop === fromKey));
-  const { stations, buses } = stopsOf(state.favorites);
-  const mine = new Set([...stations, ...buses]);
-  const rows = trip.stops.slice(start).map(([stop, time]) => {
+  const mine = new Set(Object.values(stopsOf(state.favorites)).flat());
+  const rows = trip.stops.slice(start).map(([stop, time, track]) => {
     const past = time < now - DEPARTED_GRACE_S ? ' past' : '';
-    const star = mine.has(isBusStop(stop) ? stop : stop.slice(0, 3)) ? ' mine' : '';
-    return `<li class="${past}${star}"><span class="stop">${escapeHtml(stopName(stop))}</span><span class="eta">${past ? '' : countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></li>`;
+    const star = mine.has(wholePlace(stop) ? stop : stop.slice(0, 3)) ? ' mine' : '';
+    return `<li class="${past}${star}"><span class="stop">${escapeHtml(stopName(stop))}${trackText(track)}</span><span class="eta">${past ? '' : countdown(time, now)}</span><span class="clock">${clockTime(time)}</span></li>`;
   }).join('');
   return `${saved.snapshot || saved.loading ? statusBar(saved) : ''}<section class="card"><h2>${routeBullet(trip.route)} to ${escapeHtml(stopName(trip.stops.at(-1)[0]))}</h2>
     <p class="muted small">Predicted times as of ${clockTime(opened.fetchedAt / 1000)}. Your saved stops are starred.</p>
@@ -310,20 +339,26 @@ function searchResults() {
   const words = normalize(state.searchQuery).split(' ').filter(Boolean);
   if (!words.length) return '';
   const matches = [];
-  for (const place of state.places) { // subway stations come first in the list
-    if (!routesOf(place).length) continue;
+  for (const place of state.places) { // stations come first in the list, docks last
+    if (!isUsable(place)) continue;
     if (!searchIndex.has(place.key)) {
-      const names = place.kind === 'bus' ? '' : place.complex.platforms.map((platform) => platform.name).join(' ');
-      searchIndex.set(place.key, normalize(`${place.name} ${names} ${routesOf(place).join(' ')}`).split(' '));
+      const extra = {
+        subway: () => `${place.complex.platforms.map((platform) => platform.name).join(' ')} ${routesOf(place).join(' ')}`,
+        bus: () => routesOf(place).join(' '),
+        rail: () => (place.railroad === 'lirr' ? 'lirr long island rail road' : 'mnr metro north railroad'),
+        bike: () => 'citi bike citibike dock',
+      }[place.kind]();
+      searchIndex.set(place.key, normalize(`${place.name} ${extra}`).split(' '));
     }
     const tokens = searchIndex.get(place.key);
     if (words.every((word) => tokens.some((token) => token.startsWith(word)))) matches.push(place);
     if (matches.length === 40) break;
   }
   return `<ul class="results">${matches.map((place) => {
-    const detail = place.kind === 'bus' ? `Bus · ${place.heading}` : place.complex.borough;
+    const detail = { subway: () => place.complex.borough, bus: () => `Bus · ${place.heading}`, rail: () => '', bike: () => 'Citi Bike' }[place.kind]();
+    const bullets = place.kind === 'rail' ? [place.railroad, ...place.routes] : routesOf(place);
     const action = favoriteOf(place) ? '<span class="muted small">saved</span>' : `<button data-action="add" data-place="${place.key}">Add</button>`;
-    return `<li><span>${escapeHtml(place.name)} <span class="muted small">${escapeHtml(detail)}</span><br>${routesOf(place).map(routeBullet).join('')}</span>${action}</li>`;
+    return `<li><span>${escapeHtml(place.name)} <span class="muted small">${escapeHtml(detail)}</span><br>${bullets.map(routeBullet).join('')}</span>${action}</li>`;
   }).join('') || '<li class="muted">No match</li>'}</ul>`;
 }
 
@@ -331,15 +366,15 @@ function stationsView() {
   const list = state.favorites.map((favorite, index) => {
     const place = state.placeByKey.get(keyOf(favorite));
     if (!place) return '';
-    const toggles = place.kind === 'bus' ? `<p class="small">${place.routes.map(routeBullet).join('')} ${escapeHtml(place.heading)}</p>`
+    const toggles = place.kind === 'bike' ? '<p class="muted small">Citi Bike</p>' : place.kind === 'bus' ? `<p class="small">${place.routes.map(routeBullet).join('')} ${escapeHtml(place.heading)}</p>`
       : `<div class="toggles">${directionsOf(place).map(({ key, label, routes }) => `<label class="toggle"><input type="checkbox" data-action="direction" data-index="${index}" data-key="${key}" ${favorite.hidden.includes(key) ? '' : 'checked'}>${routes.map(routeBullet).join('')} ${escapeHtml(label)}</label>`).join('')}</div>`;
-    return `<li class="card"><div class="row"><h2>${escapeHtml(place.name)}</h2><span>
+    return `<li class="card"><div class="row"><h2>${escapeHtml(place.name)}${place.kind === 'rail' ? ` ${routeBullet(place.railroad)}` : ''}</h2><span>
       <button data-action="up" data-index="${index}" ${index === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
       <button data-action="down" data-index="${index}" ${index === state.favorites.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
       <button data-action="remove" data-index="${index}" aria-label="Remove">✕</button></span></div>${toggles}</li>`;
   }).join('');
-  return `<h2>Add a station or bus stop</h2>
-    <div class="search"><input id="search" type="search" placeholder="Name or line, e.g. union sq, L, M15 14 st" value="${escapeHtml(state.searchQuery)}" autocomplete="off"></div>
+  return `<h2>Add a station, bus stop or bike dock</h2>
+    <div class="search"><input id="search" type="search" placeholder="Name or line, e.g. union sq, L, M15 14 st, lirr jamaica, citi bike 8 ave" value="${escapeHtml(state.searchQuery)}" autocomplete="off"></div>
     <div id="results">${searchResults()}</div>
     <h2>Saved</h2>${list ? `<ul class="favorites">${list}</ul>` : '<p class="muted">None yet.</p>'}
     ${state.nearestFirst && list ? '<p class="muted small">"Nearest first" is on, so this order is only used when your location is unknown.</p>' : ''}
@@ -349,7 +384,7 @@ function stationsView() {
 function aboutView() {
   return `<section class="card prose">
     <h2>How it works</h2>
-    <p>The app opens from what is already on the phone. Each refresh downloads one small file covering everything you saved: the next trains and buses, every later stop of each of them, and alerts on your lines. Underground, countdowns keep running from the phone's clock, and tapping a train shows when it should reach your transfer.</p>
+    <p>The app opens from what is already on the phone. Each refresh downloads one small file covering everything you saved: the next trains and buses, every later stop of each of them, bikes and free docks, and alerts on your lines. Underground, countdowns keep running from the phone's clock, and tapping a train shows when it should reach your transfer.</p>
     <p><strong>It can't load anything while it's closed.</strong> It refreshes when you open it or come back to it, every 30 s while it is on screen, and sometimes once more as you leave it. So open it for a moment before you go into the station. (Android may also refresh it in the background, but too rarely to count on.)</p>
     <h2>Station Wi-Fi</h2>
     <p>When the phone joins station Wi-Fi on its own, the Wi-Fi's sign-in page blocks the internet. A refresh then gives up after ${FETCH_TIMEOUT_MS / 1000} s and keeps what you had; it can never be replaced by the sign-in page. It tries again every minute, and right away when the phone reports it is back online.</p>
@@ -358,9 +393,13 @@ function aboutView() {
     <p>Used only for "Nearest first", Nearby and the map, and only after you allow it. It is never sent anywhere. The app does ask its own server for the stops it shows, which hints at where you are; the server doesn't log those requests. The map also comes from that server, not from a map company.</p>
     <h2>Buses</h2>
     <p>Bus times are predictions for buses already on their way or about to leave, so a quiet stop can show nothing. The stop list is updated with the app.</p>
+    <h2>LIRR and Metro-North</h2>
+    <p>Inbound trains are the ones that end closer to Midtown than your station; the rest are outbound. Tracks show once the railroad has announced them. Cancelled trains are left out.</p>
+    <h2>Citi Bike</h2>
+    <p>Bikes and free docks are as of the last refresh and can change in a minute. New docks appear when the app is updated.</p>
     <h2>Install</h2>
     <p>iPhone: Share → Add to Home Screen. Android: menu → Install app.</p>
-    <p class="muted small">Data: MTA, NYC Open Data. Map controls: Leaflet. Your saved stops are kept on this phone only.</p>
+    <p class="muted small">Data: MTA, Citi Bike, NYC Open Data, US Census. Map controls: Leaflet. Your saved stops are kept on this phone only.</p>
   </section>`;
 }
 
@@ -514,10 +553,10 @@ async function start() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   navigator.storage?.persist?.();
   const json = (name) => fetch(name).then((response) => response.json());
-  const [complexes, busStops, favorites, savedSnapshot, nearbySnapshot] = await Promise.all([
-    json('data/stations.json'), json('data/bus-stops.json'), readFavorites(), readSnapshot(), readNearby(),
+  const [complexes, railStops, busStops, docks, favorites, savedSnapshot, nearbySnapshot] = await Promise.all([
+    json('data/stations.json'), json('data/rail.json'), json('data/bus-stops.json'), json('data/docks.json'), readFavorites(), readSnapshot(), readNearby(),
   ]);
-  state.places = [...complexes.map(subwayPlace), ...busStops.map(busPlace)];
+  state.places = [...complexes.map(subwayPlace), ...railStops.map(railPlace), ...busStops.map(busPlace), ...docks.map(dockPlace)];
   state.placeByKey = new Map(state.places.map((place) => [place.key, place]));
   state.platformByStop = new Map(complexes.flatMap((complex) => complex.platforms.map((platform) => [platform.stop, platform])));
   state.favorites = favorites;

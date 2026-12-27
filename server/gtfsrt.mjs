@@ -1,6 +1,7 @@
 // GTFS-realtime FeedMessage -> plain objects, keeping only what the board uses.
 // Field numbers from gtfs-realtime.proto; 1001 on Alert is the MTA "Mercury"
-// extension, whose field 3 is the alert type ("Delays", "Planned - Part Suspended").
+// extension, whose field 3 is the alert type ("Delays", "Planned - Part Suspended");
+// 1005 on StopTimeUpdate is the MTA railroad extension, whose field 1 is the track.
 import { fields, str } from './pb.mjs';
 
 function stopTimeEvent(buf) {
@@ -8,22 +9,29 @@ function stopTimeEvent(buf) {
   return null;
 }
 
+const CANCELED = 3, SKIPPED = 1; // schedule_relationship of a trip and of a stop
+
 function stopTimeUpdate(buf) {
-  const update = { stop: null, arrival: null, departure: null };
+  const update = { stop: null, arrival: null, departure: null, track: '', skipped: false };
   for (const [field, value] of fields(buf)) {
     if (field === 4) update.stop = str(value);
     else if (field === 2) update.arrival = stopTimeEvent(value);
     else if (field === 3) update.departure = stopTimeEvent(value);
+    else if (field === 5) update.skipped = value === SKIPPED;
+    else if (field === 1005) {
+      for (const [inner, part] of fields(value)) if (inner === 1) update.track ||= str(part);
+    }
   }
   update.time = update.arrival ?? update.departure;
   return update;
 }
 
 function tripDescriptor(buf) {
-  const trip = { tripId: '', routeId: '', startDate: '' };
+  const trip = { tripId: '', routeId: '', startDate: '', canceled: false };
   for (const [field, value] of fields(buf)) {
     if (field === 1) trip.tripId = str(value);
     else if (field === 3) trip.startDate = str(value);
+    else if (field === 4) trip.canceled = value === CANCELED;
     else if (field === 5) trip.routeId = str(value);
   }
   return trip;
@@ -36,7 +44,7 @@ function tripUpdate(buf) {
     if (field === 1) trip = tripDescriptor(value);
     else if (field === 2) stops.push(stopTimeUpdate(value));
   }
-  return trip && { ...trip, stops: stops.filter((stop) => stop.stop && stop.time) };
+  return trip && { ...trip, stops: stops.filter((stop) => stop.stop && stop.time && !stop.skipped) };
 }
 
 function translated(buf) {
@@ -88,7 +96,7 @@ export function decodeFeed(buf) {
         if (inner === 1) entityId = str(part);
         else if (inner === 3) {
           const trip = tripUpdate(part);
-          if (trip?.stops.length) feed.trips.push(trip);
+          if (trip?.stops.length && !trip.canceled) feed.trips.push(trip);
         } else if (inner === 5) feed.alerts.push({ id: entityId, ...alert(part) });
       }
     }

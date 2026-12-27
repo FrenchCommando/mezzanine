@@ -1,6 +1,6 @@
 // One small Node process: serves the app (site/, held gzipped in memory) and
-// GET /api/board?stations=127,A27&buses=400001 (see board.mjs), and the map's
-// street tiles (scripts/geo.mjs). No dependencies.
+// GET /api/board?stations=127,A27&buses=400001&rail=lirr237,mnr1&bikes=<dock ids>
+// (see board.mjs), and the map's street tiles (scripts/geo.mjs). No dependencies.
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -9,13 +9,12 @@ import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { siteFiles } from '../scripts/precache.mjs';
 import { buildBoard } from './board.mjs';
-import { createFeedCache } from './feeds.mjs';
+import { createFeedCache, RAILROADS } from './feeds.mjs';
 
 const siteDir = fileURLToPath(new URL('../site/', import.meta.url));
 const PORT = Number(process.env.PORT ?? 8080);
 const MAX_STOPS = 40; // of each kind
-const STATION_ID = /^[A-Z0-9]{3}$/;
-const BUS_STOP_ID = /^\d{6}$/;
+const ID_PATTERNS = { stations: /^[A-Z0-9]{3}$/, buses: /^\d{6}$/, rail: /^(lirr|mnr)\d{1,3}$/, bikes: /^[0-9a-f-]{10,36}$/ };
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -72,28 +71,41 @@ const sendJson = (req, res, status, value) => {
 export function createApp({ feedCache = createFeedCache(), clock = () => Math.floor(Date.now() / 1000) } = {}) {
   const site = loadSite();
   const streets = loadStreets();
-  const busRoutes = new Map(JSON.parse(readFileSync(`${siteDir}data/bus-stops.json`, 'utf8')).map((stop) => [stop[0], stop[5]]));
-  const stationList = JSON.parse(readFileSync(`${siteDir}data/stations.json`, 'utf8'));
+  const data = (name) => JSON.parse(readFileSync(`${siteDir}data/${name}`, 'utf8'));
+  const busRoutes = new Map(data('bus-stops.json').map((stop) => [stop[0], stop[5]]));
+  const railRoutes = new Map(data('rail.json').map((stop) => [stop[0], stop[4]]));
+  const stationList = data('stations.json');
   const stationRoutes = new Map(stationList.flatMap((complex) => complex.platforms.map((platform) => [platform.stop, platform.routes])));
 
   async function board(req, res, url) {
-    const list = (name) => [...new Set((url.searchParams.get(name) ?? '').split(',').filter(Boolean))];
-    const stations = list('stations'), buses = list('buses');
-    const valid = (ids, pattern) => ids.length <= MAX_STOPS && ids.every((id) => pattern.test(id));
-    if (!(stations.length + buses.length) || !valid(stations, STATION_ID) || !valid(buses, BUS_STOP_ID)) {
-      return sendJson(req, res, 400, { error: `stations and buses: up to ${MAX_STOPS} GTFS stop ids each, comma-separated` });
+    const kinds = Object.keys(ID_PATTERNS);
+    const asked = Object.fromEntries(kinds.map((kind) => [kind, [...new Set((url.searchParams.get(kind) ?? '').split(',').filter(Boolean))]]));
+    const valid = (kind) => asked[kind].length <= MAX_STOPS && asked[kind].every((id) => ID_PATTERNS[kind].test(id));
+    if (!kinds.some((kind) => asked[kind].length) || !kinds.every(valid)) {
+      return sendJson(req, res, 400, { error: `${kinds.join(', ')}: up to ${MAX_STOPS} ids each, comma-separated` });
     }
+    const { stations, buses, bikes } = asked;
+    const railroads = Object.keys(RAILROADS).map((railroad) => ({ railroad, stops: asked.rail.filter((id) => id.startsWith(railroad)) })).filter(({ stops }) => stops.length);
     const routes = [...new Set(stations.flatMap((station) => stationRoutes.get(station) ?? []))];
-    const [feeds, alertsFeed, busFeed, busAlertsFeed] = await Promise.all([
+    const [feeds, alertsFeed, busFeed, busAlertsFeed, docksFeed, rail] = await Promise.all([
       stations.length ? feedCache.trainFeeds(stations, routes) : [],
       stations.length ? feedCache.alerts() : null,
       buses.length ? feedCache.buses() : null,
       buses.length ? feedCache.busAlerts() : null,
+      bikes.length ? feedCache.docks() : null,
+      Promise.all(railroads.map(async ({ railroad, stops }) => {
+        const [feed, railAlertsFeed] = await Promise.all([feedCache.rail(railroad), feedCache.railAlerts(railroad)]);
+        return { railroad, stops, feed, alertsFeed: railAlertsFeed };
+      })),
     ]);
-    // Trains missing is a failure (the phone keeps what it has); buses missing
-    // next to good trains is not.
-    if (stations.length ? !feeds.length : !busFeed) return sendJson(req, res, 503, { error: 'MTA feeds unavailable' });
-    sendJson(req, res, 200, buildBoard({ feeds, alertsFeed, stations, stationRoutes, now: clock(), buses, busFeed, busAlertsFeed, busRoutes }));
+    // Subway missing is a failure (the phone keeps what it has); anything else
+    // missing is not, as long as something came back.
+    const answered = stations.length ? feeds.length : busFeed || docksFeed || rail.some(({ feed }) => feed);
+    if (!answered) return sendJson(req, res, 503, { error: 'live feeds unavailable' });
+    sendJson(req, res, 200, buildBoard({
+      feeds, alertsFeed, stations, stationRoutes, now: clock(),
+      buses, busFeed, busAlertsFeed, busRoutes, rail, railRoutes, bikes, docksFeed,
+    }));
   }
 
   return async (req, res) => {

@@ -83,6 +83,33 @@ button:disabled { opacity: 0.4; cursor: default; }
 
 /* Bus routes, places, nearby */
 .bullet.bus { background: #0f61a9; border-radius: 0.35em; font-size: 0.75em; padding: 0 0.4em; height: 1.7em; white-space: nowrap; }
+.bullet.rail { border-radius: 0.35em; font-size: 0.7em; padding: 0 0.45em; height: 1.8em; white-space: nowrap; }
+.bullet[data-route="lirr"] { background: #00305a; }
+.bullet[data-route="mnr"] { background: #00305a; }
+.bullet[data-route="lirr1"] { background: #00985f; }
+.bullet[data-route="lirr2"] { background: #ce8e00; color: #121212; }
+.bullet[data-route="lirr3"] { background: #00af3f; }
+.bullet[data-route="lirr4"] { background: #a626aa; }
+.bullet[data-route="lirr5"] { background: #00b2a9; color: #121212; }
+.bullet[data-route="lirr6"] { background: #ff6319; }
+.bullet[data-route="lirr7"] { background: #6e3219; }
+.bullet[data-route="lirr8"] { background: #00a1de; color: #121212; }
+.bullet[data-route="lirr9"] { background: #c60c30; }
+.bullet[data-route="lirr10"] { background: #006ec7; }
+.bullet[data-route="lirr11"] { background: #60269e; }
+.bullet[data-route="lirr12"] { background: #4d5357; }
+.bullet[data-route="lirr13"] { background: #a626aa; }
+.bullet[data-route="mnr1"] { background: #009b3a; }
+.bullet[data-route="mnr2"] { background: #0039a6; }
+.bullet[data-route="mnr3"] { background: #ee0034; }
+.bullet[data-route="mnr4"] { background: #ee0034; }
+.bullet[data-route="mnr5"] { background: #ee0034; }
+.bullet[data-route="mnr6"] { background: #ee0034; }
+.train .track { display: block; }
+.dock { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; font-size: 0.85em; }
+.dock span { padding: 6px; border: 1px solid var(--line); border-radius: 8px; text-align: center; }
+.dock strong { display: block; font-size: 1.5em; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.dock .none { color: var(--muted); }
 .toolbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
 .toolbar button { font-size: 0.85em; }
 button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
@@ -103,13 +130,15 @@ button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-c
 #map-locate { position: absolute; top: 10px; right: 10px; z-index: 1000; }
 #map-card { position: absolute; left: 0; right: 0; bottom: 0; z-index: 1000; max-height: 50%; overflow-y: auto; padding: 0 10px env(safe-area-inset-bottom); max-width: 640px; margin: 0 auto; }
 #map-card .card { box-shadow: 0 2px 14px rgb(0 0 0 / 0.3); }
-:root { --water: #cfe0ea; --land: #f7f5ef; --park: #d9e8cc; --street: #ffffff; --street-edge: #d8d2c4; --highway: #f0d9a0; --path: #d9d3c4; --street-name: #6b6f76; }
+:root { --water: #cfe0ea; --region: #eeebe2; --land: #f7f5ef; --park: #d9e8cc; --street: #ffffff; --street-edge: #d8d2c4; --highway: #f0d9a0; --path: #d9d3c4; --street-name: #6b6f76; }
 @media (prefers-color-scheme: dark) {
-  :root { --water: #10202b; --land: #20252b; --park: #23352a; --street: #39414b; --street-edge: #39414b; --highway: #5b5236; --path: #2f353d; --street-name: #a9afb7; }
+  :root { --water: #10202b; --region: #1b2025; --land: #20252b; --park: #23352a; --street: #39414b; --street-edge: #39414b; --highway: #5b5236; --path: #2f353d; --street-name: #a9afb7; }
 }
 .pin { display: flex; align-items: center; justify-content: center; }
 .pin .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--card); border: 2px solid var(--ink); }
 .pin.stop .dot { width: 11px; height: 11px; border-radius: 3px; background: #0f61a9; border-color: #fff; }
+.pin.rail .dot { background: #00305a; border-color: #fff; }
+.pin.bike .dot { width: 10px; height: 10px; border-radius: 50%; background: #1f7a3d; border-color: #fff; }
 .pin .label { display: flex; flex-direction: column; align-items: center; font-size: 11px; font-weight: 600; line-height: 1.15; text-align: center; color: var(--ink); }
 .pin .bullets { display: flex; flex-wrap: wrap; justify-content: center; padding: 2px 3px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
 .pin .bullets .bullet { font-size: 10px; margin: 0 1px; }

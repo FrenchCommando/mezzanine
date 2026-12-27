@@ -1,13 +1,17 @@
-// Subway stations and bus stops as one kind of thing, a "place":
-//   { key: 's611' | 'b400001', kind: 'subway' | 'bus', name, lat, lon, ... }
+// Stations, bus stops and bike docks as one kind of thing, a "place":
+//   { key, kind: 'subway' | 'rail' | 'bus' | 'bike', name, lat, lon, ... }
+// Keys: 's611', 'rlirr237', 'b400001', 'd' + dock id.
 // Pure: no DOM, no network.
 
 const NEARBY = {
   subway: { within: 1600, atLeast: 3, atMost: 8 },
+  rail: { within: 3000, atLeast: 1, atMost: 3 },
   bus: { within: 500, atLeast: 3, atMost: 16 },
+  bike: { within: 600, atLeast: 0, atMost: 6 },
 };
 const MAX_STOPS = 40;            // the server's limit per request
-const OUT_OF_TOWN = 5000;        // metres to the closest station
+const OUT_OF_TOWN = 5000;        // metres: nothing further than this is "nearby"
+const MIDTOWN = { lat: 40.7527, lon: -73.9772 };
 
 export function subwayPlace(complex) {
   const mean = (field) => complex.platforms.reduce((sum, platform) => sum + platform[field], 0) / complex.platforms.length;
@@ -19,12 +23,34 @@ export function busPlace([id, name, lat, lon, direction, routes]) {
   return { key: `b${id}`, kind: 'bus', name, lat, lon, stop: id, routes, heading: HEADINGS[direction] ?? '' };
 }
 
-export const routesOf = (place) => (place.kind === 'bus' ? place.routes : [...new Set(place.complex.platforms.flatMap((platform) => platform.routes))]);
+const RAILROAD = /^(lirr|mnr)/;
+export const isRailStop = (stopId) => RAILROAD.test(stopId);
+export function railPlace([id, name, lat, lon, routes]) {
+  return { key: `r${id}`, kind: 'rail', name, lat, lon, stop: id, routes, railroad: id.match(RAILROAD)[1] };
+}
 
-export const favoriteFor = (place) => (place.kind === 'bus'
-  ? { bus: place.stop, hidden: [] }
-  : { complex: place.complex.id, stations: place.complex.platforms.map((platform) => platform.stop), hidden: [] });
-export const keyOf = (favorite) => (favorite.bus ? `b${favorite.bus}` : `s${favorite.complex}`);
+export function dockPlace([id, name, lat, lon]) {
+  return { key: `d${id}`, kind: 'bike', name, lat, lon, dock: id };
+}
+
+export const routesOf = (place) => (place.kind === 'subway' ? [...new Set(place.complex.platforms.flatMap((platform) => platform.routes))] : place.routes ?? []);
+// Bus stops with no routes are drop-off only: nothing to catch there.
+export const isUsable = (place) => place.kind !== 'bus' || place.routes.length > 0;
+
+export function favoriteFor(place) {
+  switch (place.kind) {
+    case 'bus': return { bus: place.stop, hidden: [] };
+    case 'rail': return { rail: place.stop, hidden: [] };
+    case 'bike': return { dock: place.dock, hidden: [] };
+    default: return { complex: place.complex.id, stations: place.complex.platforms.map((platform) => platform.stop), hidden: [] };
+  }
+}
+export function keyOf(favorite) {
+  if (favorite.bus) return `b${favorite.bus}`;
+  if (favorite.rail) return `r${favorite.rail}`;
+  if (favorite.dock) return `d${favorite.dock}`;
+  return `s${favorite.complex}`;
+}
 
 export function metresBetween(from, to) {
   const degree = 111_195;
@@ -33,9 +59,13 @@ export function metresBetween(from, to) {
   return Math.hypot(north, east);
 }
 
+// Metro-North's feed doesn't say which way a train goes, so for both railroads:
+// inbound means it ends closer to Midtown than here.
+export const isInbound = (place, destination) => metresBetween(destination, MIDTOWN) < metresBetween(place, MIDTOWN);
+
 // A complex can span blocks: measure to its closest platform.
 export function distanceTo(place, position) {
-  const points = place.kind === 'bus' ? [place] : place.complex.platforms;
+  const points = place.kind === 'subway' ? place.complex.platforms : [place];
   return Math.min(...points.map((point) => metresBetween(position, point)));
 }
 
@@ -43,19 +73,18 @@ export function byDistance(places, position) {
   return places.map((place) => ({ place, metres: distanceTo(place, position) })).sort((left, right) => left.metres - right.metres);
 }
 
-// What the Nearby view lists: { subway, bus }, each [{ place, metres }].
+// What the Nearby view lists: { subway, rail, bus, bike }, each [{ place, metres }].
 export function nearbyPlaces(places, position) {
   const pick = (kind) => {
     const { within, atLeast, atMost } = NEARBY[kind];
-    // Bus stops with no routes are drop-off only: nothing to catch there.
-    const sorted = byDistance(places.filter((place) => place.kind === kind && routesOf(place).length), position);
-    return sorted.filter(({ metres }, index) => index < atMost && (metres <= within || index < atLeast));
+    const sorted = byDistance(places.filter((place) => place.kind === kind && isUsable(place)), position);
+    return sorted.filter(({ metres }, index) => index < atMost && metres <= OUT_OF_TOWN && (metres <= within || index < atLeast));
   };
-  const subway = pick('subway');
-  if (!subway.length || subway[0].metres > OUT_OF_TOWN) return { subway: [], bus: [] };
   let platforms = 0;
   return {
-    subway: subway.filter(({ place }) => (platforms += place.complex.platforms.length) <= MAX_STOPS),
+    subway: pick('subway').filter(({ place }) => (platforms += place.complex.platforms.length) <= MAX_STOPS),
+    rail: pick('rail'),
     bus: pick('bus'),
+    bike: pick('bike'),
   };
 }

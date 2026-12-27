@@ -29,7 +29,16 @@ const LABELS = { GS: 'S', FS: 'S', H: 'S', SI: 'SIR', SIR: 'SIR', '6X': '6', '7X
 const isBus = (route) => /^[A-Z]+\d/.test(route);
 const busLabel = (route) => route.replace(/^([A-Z]+)0+(?=\d)/, '$1').replace(/^BX/, 'Bx').replace(/\+$/, '-SBS');
 
+// Commuter lines, prefixed by the server because their numbers repeat the
+// subway's. Colors are in style.css.
+const RAIL_LINES = {
+  lirr: 'LIRR', lirr1: 'Babylon', lirr2: 'Hempstead', lirr3: 'Oyster Bay', lirr4: 'Ronkonkoma', lirr5: 'Montauk', lirr6: 'Long Beach',
+  lirr7: 'Far Rock.', lirr8: 'W Hempstead', lirr9: 'Port Wash.', lirr10: 'Port Jeff.', lirr11: 'Belmont', lirr12: 'City', lirr13: 'Greenport',
+  mnr: 'Metro-North', mnr1: 'Hudson', mnr2: 'Harlem', mnr3: 'New Haven', mnr4: 'New Canaan', mnr5: 'Danbury', mnr6: 'Waterbury',
+};
+
 export function routeBullet(route) {
+  if (/^(lirr|mnr)/.test(route)) return `<span class="bullet rail" data-route="${escapeHtml(route)}">${escapeHtml(RAIL_LINES[route] ?? route)}</span>`;
   if (isBus(route)) return `<span class="bullet bus">${escapeHtml(busLabel(route))}</span>`;
   const label = LABELS[route] ?? route;
   const diamond = /X$/.test(route) ? ' diamond' : '';

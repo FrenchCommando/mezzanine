@@ -1,12 +1,12 @@
 # Mezzanine
 
-NYC subway and bus arrivals that stay on your phone when the network doesn't. An installable web app plus a small Node server; no npm dependencies, no build step, no API key.
+NYC subway, LIRR, Metro-North and bus arrivals, and Citi Bike docks, that stay on your phone when the network doesn't. An installable web app plus a small Node server; no npm dependencies, no build step, no API key.
 
-You save your stations and bus stops. Each refresh downloads one small file with the next trains and buses at all of them, every later stop of each, and the alerts on their lines. After that the app works without a network: countdowns run from the phone's clock, and tapping a train shows when it should reach your transfer.
+You save your stations, bus stops and bike docks. Each refresh downloads one small file with the next trains and buses at all of them, every later stop of each, the alerts on their lines, and the bikes and free docks. After that the app works without a network: countdowns run from the phone's clock, and tapping a train shows when it should reach your transfer.
 
 - **Saved:** your stops, in your order or nearest first.
-- **Nearby:** every subway station and bus stop around you, closest first.
-- **Map:** streets, subway lines, stations and bus stops, drawn from public data. Tap one for live times.
+- **Nearby:** the stations, bus stops and docks around you, closest first.
+- **Map:** streets (New York City only), train lines, stations, bus stops and docks, drawn from public data. Tap one for live times.
 
 ## When it refreshes
 
@@ -25,17 +25,17 @@ The phone may join station Wi-Fi by itself, and its sign-in page then blocks the
 
 ```
 server/pb.mjs, gtfsrt.mjs   protobuf reader and GTFS-realtime decoder
-server/feeds.mjs            fetches MTA feeds on demand, at most every 20 s each
+server/feeds.mjs            fetches MTA and Citi Bike feeds on demand, at most every 20 s each
 server/board.mjs            builds the file the phone downloads (pure)
-server/main.mjs             serves site/, map tiles and GET /api/board?stations=127,A27&buses=400001
+server/main.mjs             serves site/, map tiles and GET /api/board?stations=127,A27&buses=400001&rail=lirr237,mnr1&bikes=…
 server/map/streets.json     street tiles, generated
 site/js/snapshot.js         fetch, check and store; shared by page and service worker
 site/js/loader.js           refresh loop
-site/js/places.js           stations and bus stops, distances, what counts as nearby
+site/js/places.js           stations, stops and docks, distances, what counts as nearby
 site/js/map.js              the map, drawn on canvas under Leaflet
 site/js/app.js              screens and actions
 site/sw.js                  offline copy of the app, background refresh
-site/data/                  station, bus stop and map data, generated
+site/data/                  station, bus stop, dock and map data, generated
 site/vendor/leaflet/        Leaflet, unmodified
 ```
 
@@ -46,7 +46,7 @@ npm start            http://localhost:8080 (PORT to change it)
 npm test
 npm run precache     after any change under site/ (npm test fails if forgotten)
 npm run stations     refresh the station list
-npm run geo          refresh bus stops, streets and subway lines (bus routes change about 4 times a year)
+npm run geo          refresh bus stops, commuter stations, docks, streets and train lines (bus routes change about 4 times a year, new docks appear more often)
 npm run icons        after editing icon.svg
 ```
 

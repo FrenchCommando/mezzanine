@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { busPlace, byDistance, favoriteFor, keyOf, nearbyPlaces, subwayPlace } from '../site/js/places.js';
+import { busPlace, byDistance, dockPlace, favoriteFor, isInbound, keyOf, nearbyPlaces, railPlace, subwayPlace } from '../site/js/places.js';
 import { alertText, distanceText, routeBullet } from '../site/js/format.js';
-import { buildBusStops, chain, cutIntoTiles, pack, project, simplify, TILE_UNITS, titleCase } from '../scripts/geo.mjs';
+import { buildBusStops, buildRailStops, chain, cutIntoTiles, pack, parseCsv, project, simplify, TILE_UNITS, titleCase } from '../scripts/geo.mjs';
 
 const data = (name) => JSON.parse(readFileSync(new URL(`../site/data/${name}`, import.meta.url), 'utf8'));
-const places = [...data('stations.json').map(subwayPlace), ...data('bus-stops.json').map(busPlace)];
+const places = [...data('stations.json').map(subwayPlace), ...data('rail.json').map(railPlace), ...data('bus-stops.json').map(busPlace), ...data('docks.json').map(dockPlace)];
 const UNION_SQ = { lat: 40.7352, lon: -73.9905 };
 
 test('nearby: closest first, within the limits the server accepts', () => {
@@ -21,20 +21,42 @@ test('nearby: closest first, within the limits the server accepts', () => {
 });
 
 test('nearby: nothing outside New York, something in a far corner of it', () => {
-  assert.deepEqual(nearbyPlaces(places, { lat: 48.8566, lon: 2.3522 }), { subway: [], bus: [] });
+  assert.deepEqual(nearbyPlaces(places, { lat: 48.8566, lon: 2.3522 }), { subway: [], rail: [], bus: [], bike: [] });
   assert.ok(nearbyPlaces(places, { lat: 40.5795, lon: -73.8366 }).subway.length >= 3); // Rockaway
+  const ronkonkoma = nearbyPlaces(places, { lat: 40.808, lon: -73.106 });
+  assert.equal(ronkonkoma.rail[0].place.name, 'Ronkonkoma');
+  assert.deepEqual([ronkonkoma.subway, ronkonkoma.bike], [[], []]);
 });
 
 test('saved places order by distance, and map back to their keys', () => {
   const pick = ['Times Sq-42 St', '14 St-Union Sq'].map((name) => places.find((place) => place.name === name));
   assert.deepEqual(byDistance(pick, UNION_SQ).map(({ place }) => place.name), ['14 St-Union Sq', 'Times Sq-42 St']);
-  const bus = places.find((place) => place.kind === 'bus');
-  for (const place of [...pick, bus]) assert.equal(keyOf(favoriteFor(place)), place.key);
+  const others = ['rail', 'bus', 'bike'].map((kind) => places.find((place) => place.kind === kind));
+  for (const place of [...pick, ...others]) assert.equal(keyOf(favoriteFor(place)), place.key);
 });
 
 test('place keys are unique; bus stop ids are 6 digits, as the server assumes', () => {
   assert.equal(new Set(places.map((place) => place.key)).size, places.length);
   for (const [id] of data('bus-stops.json')) assert.match(id, /^\d{6}$/);
+  for (const [id] of data('rail.json')) assert.match(id, /^(lirr|mnr)\d{1,3}$/);
+  for (const [id] of data('docks.json')) assert.match(id, /^[0-9a-f-]{10,36}$/);
+});
+
+test('rail: inbound is toward Midtown, bullets are not subway lines', () => {
+  const rail = (id) => places.find((place) => place.key === `r${id}`);
+  const [jamaica, penn, babylon] = [rail('lirr102'), rail('lirr237'), rail('lirr27')];
+  assert.ok(isInbound(jamaica, penn));
+  assert.ok(!isInbound(jamaica, babylon));
+  assert.ok(!isInbound(penn, jamaica));
+  assert.match(routeBullet('lirr1'), /data-route="lirr1">Babylon</);
+});
+
+test('rail data: quoted and plain tables, prefixed ids', () => {
+  assert.deepEqual(parseCsv('"a","b"\n"1, x","say ""hi"""\n'), [{ a: '1, x', b: 'say "hi"' }]);
+  assert.deepEqual(parseCsv('a,b,c\r\n1,,3\r\n'), [{ a: '1', b: '', c: '3' }]);
+  const stops = [{ stop_id: '7', stop_name: 'Town', stop_lat: '41', stop_lon: '-73' }];
+  const stopTimes = [{ trip_id: 't', stop_id: '7' }];
+  assert.deepEqual(buildRailStops('mnr', { stops, trips: [{ trip_id: 't', route_id: '2' }], stopTimes }), [['mnr7', 'Town', 41, -73, ['mnr2']]]);
 });
 
 test('bullets tell bus routes from subway lines', () => {
