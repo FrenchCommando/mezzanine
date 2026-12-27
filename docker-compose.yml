@@ -1,0 +1,20 @@
+name: mezzanine
+
+# App + MTA feed proxy in one read-only Node container, published on loopback
+# only. The host nginx (deploy/edge-mezzanine.conf) terminates TLS for
+# mezzanine.http.nyc and proxies here. Deployed by FrenchCommando/pi-deploy.
+
+services:
+  mezzanine:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    image: mezzanine:latest
+    container_name: mezzanine
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:3070:8080"

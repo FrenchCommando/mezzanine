@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#16191d"/>
+  <!-- street, mezzanine, platform -->
+  <rect x="96" y="132" width="320" height="22" rx="11" fill="#f4f1ea"/>
+  <rect x="96" y="245" width="320" height="22" rx="11" fill="#fccc0a"/>
+  <path d="M150 154 L210 245 M302 154 L362 245" stroke="#f4f1ea" stroke-width="16" stroke-linecap="round"/>
+  <circle cx="176" cy="360" r="52" fill="#ee352e"/>
+  <circle cx="336" cy="360" r="52" fill="#0039a6"/>
+</svg>

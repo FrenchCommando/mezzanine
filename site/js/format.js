@@ -1,0 +1,37 @@
+// Pure helpers shared by every view. Times are POSIX seconds from the feed,
+// compared with the phone's clock, so countdowns keep moving offline.
+
+// One rule for "how many minutes away", used everywhere a countdown shows, so
+// two places on screen never disagree. Floor, like the station countdown clocks.
+export function minutesAway(time, nowSec) {
+  return Math.floor((time - nowSec) / 60);
+}
+
+export function countdown(time, nowSec) {
+  const minutes = minutesAway(time, nowSec);
+  return minutes <= 0 ? 'now' : `${minutes} min`;
+}
+
+export const clockTime = (time) => new Date(time * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+export function age(seconds) {
+  if (seconds < 60) return `${Math.max(0, Math.round(seconds))} s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min`;
+  return `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+}
+
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+export const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => ESCAPES[char]);
+
+// Feed route ids -> what the bullet shows. X routes are the diamond expresses.
+const LABELS = { GS: 'S', FS: 'S', H: 'S', SI: 'SIR', SIR: 'SIR', '6X': '6', '7X': '7', FX: 'F' };
+export function routeBullet(route) {
+  const label = LABELS[route] ?? route;
+  const diamond = /X$/.test(route) ? ' diamond' : '';
+  return `<span class="bullet${diamond}" data-route="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
+}
+
+// MTA alert text writes route bullets as [A], [SIR], [accessibility icon]…
+export function alertText(text) {
+  return escapeHtml(text).replace(/\[([A-Z0-9]{1,3})\]/g, (_, route) => routeBullet(route));
+}

@@ -1,0 +1,13 @@
+{
+  "name": "mezzanine",
+  "private": true,
+  "type": "module",
+  "description": "NYC subway arrivals that are already loaded when you need them. Installable PWA + tiny GTFS-realtime proxy.",
+  "scripts": {
+    "start": "node server/main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "precache": "node scripts/precache.mjs",
+    "stations": "node scripts/stations.mjs",
+    "icons": "node scripts/icons.mjs"
+  }
+}
