@@ -6,6 +6,7 @@ You save your stations, bus stops and bike docks. Each refresh downloads one sma
 
 - **Saved:** your stops, in your order or nearest first.
 - **Nearby:** the stations, bus stops and docks around you, closest first.
+- **Go:** which trains to take to any station, stop or dock, and where to change, planned from the trains running now. An opened itinerary stays on the phone.
 - **Map:** streets (New York City only), train lines, stations, bus stops and docks, drawn from public data. Tap one for live times.
 
 ## When it refreshes
@@ -15,7 +16,7 @@ You save your stations, bus stops and bike docks. Each refresh downloads one sma
 
 ## Privacy
 
-Location never leaves the phone. The app does ask the server for the stops it shows, which hints at where you are, so the host nginx keeps no log for this site. The map uses no outside map service.
+The exact location never leaves the phone. The app does ask the server for the stops it shows, and Go sends the stations around you with the minutes to walk to each. Both tell roughly where you are, so the host nginx keeps no log for this site. The map uses no outside map service.
 
 ## Station Wi-Fi
 
@@ -27,8 +28,10 @@ The phone may join station Wi-Fi by itself, and its sign-in page then blocks the
 server/pb.mjs, gtfsrt.mjs   protobuf reader and GTFS-realtime decoder
 server/feeds.mjs            fetches MTA and Citi Bike feeds on demand, at most every 20 s each
 server/board.mjs            builds the file the phone downloads (pure)
+server/plan.mjs             finds itineraries in the live feeds (pure)
 server/main.mjs             serves site/, map tiles and GET /api/board?stations=127,A27&buses=400001&rail=lirr237,mnr1&bikes=…
-server/map/streets.json     street tiles, generated
+                            and GET /api/plan?from=127:300&to=R01:0 (station:seconds on foot)
+server/map/                 street tiles and transfer times, generated
 site/js/snapshot.js         fetch, check and store; shared by page and service worker
 site/js/loader.js           refresh loop
 site/js/places.js           stations, stops and docks, distances, what counts as nearby

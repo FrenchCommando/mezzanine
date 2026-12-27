@@ -69,6 +69,22 @@ export function distanceTo(place, position) {
   return Math.min(...points.map((point) => metresBetween(position, point)));
 }
 
+// Stations to start or end a trip at, as [[station id, seconds on foot]]. From a
+// station: itself, or a short walk to a neighbour. From anywhere else: around it.
+// Whole minutes, so the server isn't told more about where you are than it needs.
+const WALK_SPEED = 1; // metres per second in a straight line, as in server/plan.mjs
+export const walkSeconds = (metres) => Math.max(1, Math.round(metres / WALK_SPEED / 60)) * 60;
+export function tripEnds(places, target) {
+  const isStation = target.kind === 'subway' || target.kind === 'rail';
+  const own = target.kind === 'subway' ? target.complex.platforms.map((platform) => platform.stop) : target.kind === 'rail' ? [target.stop] : [];
+  const reach = isStation ? 600 : 1600;
+  const around = ['subway', 'rail'].flatMap((kind) => byDistance(places.filter((place) => place.kind === kind && place.key !== target.key), target)
+    .filter(({ metres }, index) => metres <= reach || (!isStation && index < (kind === 'subway' ? 3 : 1) && metres <= OUT_OF_TOWN)).slice(0, 8))
+    .flatMap(({ place }) => (place.kind === 'rail' ? [[place.stop, distanceTo(place, target)]]
+      : place.complex.platforms.map((platform) => [platform.stop, metresBetween(target, platform)])));
+  return [...own.map((stop) => [stop, 0]), ...around.map(([stop, metres]) => [stop, walkSeconds(metres)])].slice(0, MAX_STOPS);
+}
+
 export function byDistance(places, position) {
   return places.map((place) => ({ place, metres: distanceTo(place, position) })).sort((left, right) => left.metres - right.metres);
 }

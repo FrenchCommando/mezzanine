@@ -11,5 +11,8 @@
 - **LIRR and Metro-North ids get a `lirr` or `mnr` prefix** as soon as they are read. Both number stops and routes from 1, and so does the subway.
 - **Inbound and outbound are worked out from the last stop** (closer to Midtown than here means inbound), because Metro-North's feed gives no direction.
 - **Cancelled trains are in the LIRR feed**, marked `schedule_relationship` 3 and still carrying times, so the decoder drops them. The replacement train is a separate entry.
+- **Go plans on live trains, not the timetable**, so it follows today's reroutes. The subway feeds only list trains starting within about 40 to 60 minutes, so `estimateLater` repeats each line's newest train at its current pace; without it, 1 trip in 6 between random stations had no answer (December 2026). Those legs are marked `estimated` and shown with a ~.
+- **The Staten Island Ferry is made up from its timetable** (every 30 minutes, 25 minute crossing): it has no feed here. Its stop ids are the terminal stations plus F.
+- **Subway-only options are searched apart from the ones with LIRR or Metro-North**, which cost more, so a faster commuter train never hides the subway.
 - **Citi Bike's bike count includes e-bikes**; the server subtracts them. Dock names ship with the app, so a new dock is missing until `npm run geo` runs again.
 - **Subway stop ids** are a 3-character station id plus N or S. The server relies on that; a test checks the station list.

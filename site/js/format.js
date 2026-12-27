@@ -24,7 +24,7 @@ const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 export const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => ESCAPES[char]);
 
 // Feed route ids -> what the bullet shows. X routes are the diamond expresses.
-const LABELS = { GS: 'S', FS: 'S', H: 'S', SI: 'SIR', SIR: 'SIR', '6X': '6', '7X': '7', FX: 'F' };
+const LABELS = { FERRY: 'Ferry', GS: 'S', FS: 'S', H: 'S', SI: 'SIR', SIR: 'SIR', '6X': '6', '7X': '7', FX: 'F' };
 // Bus routes are letters then digits (M15, BX12+); no subway route is.
 const isBus = (route) => /^[A-Z]+\d/.test(route);
 const busLabel = (route) => route.replace(/^([A-Z]+)0+(?=\d)/, '$1').replace(/^BX/, 'Bx').replace(/\+$/, '-SBS');

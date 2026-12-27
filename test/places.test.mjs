@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { busPlace, byDistance, dockPlace, favoriteFor, isInbound, keyOf, nearbyPlaces, railPlace, subwayPlace } from '../site/js/places.js';
+import { busPlace, byDistance, dockPlace, favoriteFor, isInbound, keyOf, nearbyPlaces, railPlace, subwayPlace, tripEnds } from '../site/js/places.js';
 import { alertText, distanceText, routeBullet } from '../site/js/format.js';
 import { buildBusStops, buildRailStops, chain, cutIntoTiles, pack, parseCsv, project, simplify, TILE_UNITS, titleCase } from '../scripts/geo.mjs';
 
@@ -49,6 +49,17 @@ test('rail: inbound is toward Midtown, bullets are not subway lines', () => {
   assert.ok(!isInbound(jamaica, babylon));
   assert.ok(!isInbound(penn, jamaica));
   assert.match(routeBullet('lirr1'), /data-route="lirr1">Babylon</);
+});
+
+test('trip ends: a station itself at once, neighbours and positions on foot', () => {
+  const penn = places.find((place) => place.key === 'rlirr237');
+  const ends = new Map(tripEnds(places, penn));
+  assert.equal(ends.get('lirr237'), 0);
+  assert.ok(ends.get('128') >= 60, 'the 1 2 3 at Penn Station is a walk away');
+  const here = tripEnds(places, UNION_SQ);
+  assert.ok(here.length > 3 && here.length <= 40);
+  for (const [, seconds] of here) assert.equal(seconds % 60, 0, 'whole minutes only');
+  assert.deepEqual(tripEnds(places, { lat: 48.8566, lon: 2.3522 }), []);
 });
 
 test('rail data: quoted and plain tables, prefixed ids', () => {

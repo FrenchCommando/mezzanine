@@ -1,6 +1,7 @@
 // One small Node process: serves the app (site/, held gzipped in memory) and
 // GET /api/board?stations=127,A27&buses=400001&rail=lirr237,mnr1&bikes=<dock ids>
-// (see board.mjs), and the map's street tiles (scripts/geo.mjs). No dependencies.
+// (see board.mjs), GET /api/plan?from=127:300,A27:420&to=R01:0 (station:seconds on
+// foot, see plan.mjs), and the map's street tiles (scripts/geo.mjs). No dependencies.
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -8,13 +9,16 @@ import { gzipSync } from 'node:zlib';
 import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { siteFiles } from '../scripts/precache.mjs';
-import { buildBoard } from './board.mjs';
+import { buildAlerts, buildBoard } from './board.mjs';
 import { createFeedCache, RAILROADS } from './feeds.mjs';
+import { buildFootpaths, buildPlan, stationOf } from './plan.mjs';
 
 const siteDir = fileURLToPath(new URL('../site/', import.meta.url));
 const PORT = Number(process.env.PORT ?? 8080);
 const MAX_STOPS = 40; // of each kind
 const ID_PATTERNS = { stations: /^[A-Z0-9]{3}$/, buses: /^\d{6}$/, rail: /^(lirr|mnr)\d{1,3}$/, bikes: /^[0-9a-f-]{10,36}$/ };
+
+const PLAN_END = /^([A-Z0-9]{3}|(?:lirr|mnr)\d{1,3}):(\d{1,4})$/;
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -73,9 +77,42 @@ export function createApp({ feedCache = createFeedCache(), clock = () => Math.fl
   const streets = loadStreets();
   const data = (name) => JSON.parse(readFileSync(`${siteDir}data/${name}`, 'utf8'));
   const busRoutes = new Map(data('bus-stops.json').map((stop) => [stop[0], stop[5]]));
-  const railRoutes = new Map(data('rail.json').map((stop) => [stop[0], stop[4]]));
+  const railStops = data('rail.json');
+  const railRoutes = new Map(railStops.map((stop) => [stop[0], stop[4]]));
   const stationList = data('stations.json');
   const stationRoutes = new Map(stationList.flatMap((complex) => complex.platforms.map((platform) => [platform.stop, platform.routes])));
+
+  const allStations = [...stationRoutes.keys()], allRoutes = [...new Set([...stationRoutes.values()].flat())];
+  const footpaths = buildFootpaths([
+    ...stationList.flatMap((complex) => complex.platforms.map(({ stop, lat, lon }) => ({ id: stop, lat, lon }))),
+    ...railStops.map(([id, , lat, lon]) => ({ id, lat, lon })),
+  ], JSON.parse(readFileSync(new URL('./map/transfers.json', import.meta.url), 'utf8')));
+
+  async function plan(req, res, url) {
+    const ends = ['from', 'to'].map((name) => (url.searchParams.get(name) ?? '').split(',').map((text) => text.match(PLAN_END)));
+    if (!ends.every((list) => list.length <= MAX_STOPS && list.every(Boolean))) {
+      return sendJson(req, res, 400, { error: `from and to: up to ${MAX_STOPS} station:seconds each, comma-separated` });
+    }
+    const [from, to] = ends.map((list) => list.map(([, station, seconds]) => [station, Number(seconds)]));
+    const railroads = Object.keys(RAILROADS);
+    const [feeds, rail, ...alertFeeds] = await Promise.all([
+      feedCache.trainFeeds(allStations, allRoutes),
+      Promise.all(railroads.map((railroad) => feedCache.rail(railroad))),
+      feedCache.alerts(),
+      ...railroads.map((railroad) => feedCache.railAlerts(railroad)),
+    ]);
+    if (!feeds.length) return sendJson(req, res, 503, { error: 'live feeds unavailable' });
+    const now = clock();
+    const options = buildPlan({
+      subwayTrips: feeds.flatMap((feed) => feed.trips), railTrips: rail.flatMap((feed) => feed?.trips ?? []), footpaths, from, to, now,
+    });
+    const legs = options.flatMap((option) => option.legs);
+    const alerts = buildAlerts({
+      alerts: alertFeeds.flatMap((feed) => feed?.alerts ?? []), now, placeOf: stationOf,
+      routes: new Set(legs.map((leg) => leg.route)), stations: [],
+    }).filter((alert) => alert.start <= now).map(({ id, type, routes, header }) => ({ id, type, routes, header }));
+    sendJson(req, res, 200, { v: 1, now, feedTime: Math.min(...feeds.map((feed) => feed.timestamp).filter(Boolean)), options, alerts });
+  }
 
   async function board(req, res, url) {
     const kinds = Object.keys(ID_PATTERNS);
@@ -115,6 +152,7 @@ export function createApp({ feedCache = createFeedCache(), clock = () => Math.fl
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(req, res, { status: 405, type: 'text/plain', body: 'method not allowed\n' });
       if (url.pathname === '/healthz') return send(req, res, { type: 'text/plain', body: 'ok\n' });
       if (url.pathname === '/api/board') return await board(req, res, url);
+      if (url.pathname === '/api/plan') return await plan(req, res, url);
       const tile = url.pathname.match(/^\/map\/streets\/(\d{1,5}-\d{1,5})\.json$/);
       // The app asks with ?v=<hash of the streets>, so a copy never goes stale.
       if (tile) return send(req, res, { type: TYPES['.json'], ...(streets.get(tile[1]) ?? NO_STREETS), headers: { 'Cache-Control': 'public, max-age=31536000, immutable' } });

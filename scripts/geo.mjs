@@ -4,6 +4,7 @@
 //   site/data/docks.json       Citi Bike docks
 //   site/data/map.json         land, parks, train lines (ships with the app)
 //   server/map/streets.json    streets, cut into tiles the server hands out
+//   server/map/transfers.json  how long changing trains takes, per station
 // Rerun when bus routes change (the MTA revises them about 4 times a year) and
 // to pick up new Citi Bike docks.
 import { createHash } from 'node:crypto';
@@ -252,12 +253,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     f: 'geojson', where: `GEOID NOT IN ('${CITY_COUNTIES.join("','")}')`, outFields: 'GEOID', outSR: '4326',
     geometry: AROUND.join(','), geometryType: 'esriGeometryEnvelope', inSR: '4326', spatialRel: 'esriSpatialRelIntersects',
   });
-  const [busRows, streets, boroughs, parks, [subwayTrips, subwayShapes], lirr, mnr, docks, region] = await Promise.all([
+  const [busRows, streets, boroughs, parks, [subwayTrips, subwayShapes, transfers], lirr, mnr, docks, region] = await Promise.all([
     query(STATE, '2ucp-7wg5', "select stop_id,stop_name,direction,route_id,latitude,longitude,boarding where in_effect='true' order by stop_id,route_id limit 100000"),
     query(CITY, 'inkn-q76z', "select the_geom,full_street_name,rw_type where status='2' and rw_type in ('1','2','3','6','9') order by physicalid limit 300000"),
     query(CITY, 'gthc-hcne', 'select the_geom limit 100'),
     query(CITY, 'enfh-gkve', 'select multipolygon limit 50000'),
-    gtfs('gtfs_subway', ['trips', 'shapes']),
+    gtfs('gtfs_subway', ['trips', 'shapes', 'transfers']),
     railroad('lirr'),
     railroad('mnr'),
     download(DOCKS).then((response) => response.json()),
@@ -275,6 +276,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   save('site/data/rail.json', [...lirr.stops, ...mnr.stops]);
   save('site/data/docks.json', docks.data.stations.map((dock) => [dock.station_id, dock.name, Number(dock.lat.toFixed(5)), Number(dock.lon.toFixed(5))])
     .sort(([, left], [, right]) => left.localeCompare(right)));
+  save('server/map/transfers.json', transfers.map((row) => [row.from_stop_id, row.to_stop_id, Number(row.min_transfer_time)]));
   const streetsVersion = save('server/map/streets.json', streetTiles(streets));
   save('site/data/map.json', {
     streetsVersion,

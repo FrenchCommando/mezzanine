@@ -2,17 +2,21 @@
 // stored snapshots (js/snapshot.js, js/loader.js); the network only replaces them.
 import { age, alertText, clockTime, countdown, distanceText, escapeHtml, minutesAway, routeBullet } from './format.js';
 import { createLoader } from './loader.js';
-import { busPlace, byDistance, distanceTo, dockPlace, favoriteFor, isInbound, isRailStop, isUsable, keyOf, nearbyPlaces, railPlace, routesOf, subwayPlace } from './places.js';
+import { busPlace, byDistance, distanceTo, dockPlace, favoriteFor, isInbound, isRailStop, isUsable, keyOf, metresBetween, nearbyPlaces, railPlace, routesOf, subwayPlace, tripEnds, walkSeconds } from './places.js';
 
-const { readFavorites, writeFavorites, readSnapshot, readNearby, writeNearby, refresh, load, stopsOf } = self.Mezzanine;
+const { readFavorites, writeFavorites, readSnapshot, readNearby, writeNearby, readPlan, loadPlan, refresh, load, stopsOf } = self.Mezzanine;
 
 const FETCH_TIMEOUT_MS = 6000;   // subway Wi-Fi: give up fast, keep the snapshot
+const PLAN_TIMEOUT_MS = 10000;   // the server reads every line's feed for this one
 const LIVE_FOR_S = 90;           // a snapshot younger than this is shown as live
 const DEPARTED_GRACE_S = 30;
 const POSITION_FOR_S = 30 * 60;  // an older position is no longer "where I am"
 const OPEN_TRIP_KEY = 'mezzanine-open-trip';
 const ORDER_KEY = 'mezzanine-order';       // 'near' once "Nearest first" is on
 const POSITION_KEY = 'mezzanine-position'; // stays on this phone; exists once location was allowed
+
+const TRIP_KEY = 'mezzanine-trip';         // { from, to, recent }: place keys, from can be 'here'
+const OPEN_ROUTE_KEY = 'mezzanine-open-route';
 
 const app = document.getElementById('app');
 const mapView = document.getElementById('map-view');
@@ -25,6 +29,8 @@ const state = {
   nearestFirst: localStorage.getItem(ORDER_KEY) === 'near',
   nearbyKind: 'all',
   searchQuery: '',
+  trip: { from: 'here', to: null, recent: [] },
+  picking: null, // 'from' or 'to' while choosing an end of the trip
   listHash: '#board', // where "Back" goes from a train
   map: null, mapLoading: false, mapError: null,
 };
@@ -73,8 +79,23 @@ const onMap = createLoader({
   onChange: () => render(),
 });
 
+// The trip being planned. Its snapshot holds the server's plan as `board`.
+const tripName = () => `${state.trip.from}>${state.trip.to}`;
+const tripPlace = (key) => (key === 'here' ? currentPosition() : state.placeByKey.get(key)) ?? null;
+function tripRequest() {
+  const [from, to] = [tripPlace(state.trip.from), tripPlace(state.trip.to)];
+  if (!from || !to) return null;
+  const request = { trip: tripName(), from: tripEnds(state.places, from), to: tripEnds(state.places, to) };
+  return request.from.length && request.to.length ? request : null;
+}
+const planner = createLoader({
+  wanted: () => (route()[0] === 'go' && !state.picking ? tripRequest() : null),
+  fetchSnapshot: (request) => loadPlan(request, PLAN_TIMEOUT_MS),
+  onChange: () => render(),
+});
+
 const loaders = [saved, nearby, onMap];
-const viewLoader = () => ({ nearby, map: onMap })[route()[0]] ?? saved;
+const viewLoader = () => ({ nearby, map: onMap, go: planner })[route()[0]] ?? saved;
 
 // The newest snapshot that answers for this place, whichever view loaded it.
 function loaderFor(place) {
@@ -84,10 +105,11 @@ function loaderFor(place) {
 
 // Loads what the current view needs unless it already has it fresh.
 function refreshView({ olderThan = 15 } = {}) {
-  for (const loader of loaders) loader.stop();
+  for (const loader of [...loaders, planner]) loader.stop();
   const loader = viewLoader();
   const place = mapPlace();
-  const complete = loader === saved ? loader.covers(stopsOf(state.favorites))
+  const complete = loader === planner ? planner.snapshot?.trip === tripName()
+    : loader === saved ? loader.covers(stopsOf(state.favorites))
     : loader === onMap ? Boolean(place) && loader.covers(stopsOfPlaces([place]))
     : Boolean(nearbyLists()) && loader.covers(stopsOfPlaces(Object.values(nearbyLists()).flat().map(({ place }) => place)));
   if (complete && loader.age() <= olderThan && !loader.lastError) loader.schedule();
@@ -110,7 +132,7 @@ document.addEventListener('visibilitychange', async () => {
     if (wantsPosition()) locate();
     refreshView();
   } else {
-    loaders.forEach((loader) => loader.stop());
+    [...loaders, planner].forEach((loader) => loader.stop());
     // Leaving the app: let the service worker take one more snapshot, so the
     // phone goes into your pocket with the freshest data the network allows.
     if (saved.age() > 60) navigator.serviceWorker?.controller?.postMessage('refresh');
@@ -123,7 +145,7 @@ window.addEventListener('online', () => viewLoader().retryNow());
 // Only after the person allowed it once, and only where it's used.
 function wantsPosition() {
   const view = route()[0];
-  return localStorage.getItem(POSITION_KEY) !== null && (view === 'nearby' || view === 'map' || (view === 'board' && state.nearestFirst));
+  return localStorage.getItem(POSITION_KEY) !== null && (view === 'nearby' || view === 'map' || (view === 'board' && state.nearestFirst) || (view === 'go' && state.trip.from === 'here'));
 }
 
 // `exact`: the person asked for it, so don't settle for a recent position.
@@ -139,7 +161,7 @@ function locate({ recenter = false, exact = false } = {}) {
     localStorage.setItem(POSITION_KEY, JSON.stringify(state.position));
     state.map?.setPosition(state.position, recenter);
     render();
-    if (route()[0] === 'nearby') refreshView();
+    if (['nearby', 'go'].includes(route()[0])) refreshView();
   }, (error) => {
     state.locating = false;
     state.positionError = error.code === error.PERMISSION_DENIED
@@ -234,7 +256,7 @@ function placeCard(place, { metres = null, showMapLink = true, ...options }) {
   const mapLink = showMapLink ? `<a href="#map/${place.key}">Map</a>` : '<button data-action="close-card" aria-label="Close">✕</button>';
   const owner = place.kind === 'rail' ? ` ${routeBullet(place.railroad)}` : place.kind === 'bike' ? ' <span class="muted small">Citi Bike</span>' : '';
   return `<section class="card" data-place="${place.key}"><div class="place-head"><h2>${escapeHtml(place.name)}${owner}</h2>
-    <span class="place-actions">${distance}${mapLink}<button class="star" data-action="toggle" data-place="${place.key}" aria-pressed="${isSaved}" aria-label="${isSaved ? 'Remove from saved' : 'Save'}">${isSaved ? '★' : '☆'}</button></span></div>
+    <span class="place-actions">${distance}<a href="#go/to/${place.key}">Go</a>${mapLink}<button class="star" data-action="toggle" data-place="${place.key}" aria-pressed="${isSaved}" aria-label="${isSaved ? 'Remove from saved' : 'Save'}">${isSaved ? '★' : '☆'}</button></span></div>
     ${placeTimes(place, options)}</section>`;
 }
 
@@ -266,7 +288,7 @@ function nearbyView() {
   if (!lists) {
     return `<section class="empty"><p>See the subway and commuter stations, bus stops and Citi Bike docks around you, closest first, live.</p>${locationNote()}
       <button data-action="locate" ${state.locating ? 'disabled' : ''}>Use my location</button>
-      <p class="muted small">Your location stays on your phone. The app only asks its server for the stops nearby, and the server keeps no record of it.</p></section>`;
+      <p class="muted small">Your exact location stays on your phone. The app only asks its server for the stops nearby, and the server keeps no record of it.</p></section>`;
   }
   const kinds = [['all', 'All'], ...Object.entries(KIND_TITLES)]
     .map(([kind, label]) => `<button data-action="nearby-kind" data-kind="${kind}" aria-pressed="${state.nearbyKind === kind}">${label}</button>`).join('');
@@ -314,6 +336,106 @@ function tripView(encodedId, fromKey) {
     <ol class="stops">${rows}</ol></section>${back}`;
 }
 
+// ---------- planning a trip ----------
+
+const inMinutes = (seconds) => `${Math.max(1, Math.round(seconds / 60))} min`;
+const routeId = (option) => option.legs.map((leg) => leg.id).join(' ');
+const tripEndName = (key) => (key === 'here' ? 'My location' : state.placeByKey.get(key)?.name ?? 'Choose a place');
+
+function saveTrip(changes) {
+  Object.assign(state.trip, changes);
+  const { from, to, recent } = state.trip;
+  state.trip.recent = [...new Set([to, from, ...recent])].filter((key) => key && key !== 'here').slice(0, 8);
+  localStorage.setItem(TRIP_KEY, JSON.stringify(state.trip));
+}
+
+function pickResults() {
+  const matches = searchPlaces(state.searchQuery);
+  const saved = state.favorites.map(keyOf);
+  const list = matches ?? [...new Set([...state.trip.recent, ...saved])].map((key) => state.placeByKey.get(key)).filter(Boolean);
+  const here = state.picking === 'from' && !matches ? '<li><button class="pick" data-action="pick" data-place="here">My location</button></li>' : '';
+  return `<ul class="results">${here}${list.map((place) => `<li><button class="pick" data-action="pick" data-place="${place.key}">${placeSummary(place)}</button></li>`).join('') || (matches ? '<li class="muted">No match</li>' : '')}</ul>`;
+}
+
+// The trains of an option in one line: walk 4 min > N > 7
+function routeLine(option) {
+  const walk = (seconds) => (seconds >= 60 ? [`<span class="muted small">walk ${inMinutes(seconds)}</span>`] : []);
+  const parts = option.legs.flatMap((leg, index) => [...(index ? [] : walk(leg.walk)), routeBullet(leg.route)]);
+  return [...parts, ...walk(option.walk)].join(' <span class="muted">›</span> ');
+}
+
+function optionCard(option) {
+  const now = nowSec(), wait = minutesAway(option.leave, now);
+  const guess = option.legs.some((leg) => leg.estimated) ? '~' : '';
+  return `<a class="card option" href="#route/${encodeURIComponent(routeId(option))}"><span class="route-line">${routeLine(option)}</span>
+    <span class="route-times"><strong>${wait <= 0 ? 'Leave now' : `Leave in ${wait} min`}</strong><span>arrive ${guess}${clockTime(option.arrive)} <span class="muted">(${guess}${inMinutes(option.arrive - Math.max(option.leave, now))})</span></span></span></a>`;
+}
+
+function goView() {
+  const { from, to } = state.trip;
+  if (state.picking) {
+    return `<h2>${state.picking === 'to' ? 'Where to?' : 'Starting from?'}</h2>
+      <div class="search"><input id="search" type="search" placeholder="Station, bus stop or dock" value="${escapeHtml(state.searchQuery)}" autocomplete="off"><button data-action="pick-cancel">Cancel</button></div>
+      <div id="results">${pickResults()}</div>`;
+  }
+  const end = (name, label, key) => `<button class="trip-end" data-action="pick-start" data-end="${name}"><span class="muted small">${label}</span> ${escapeHtml(tripEndName(key))}</button>`;
+  const form = `<section class="card trip-form"><div>${end('from', 'From', from)}${end('to', 'To', to)}</div><button data-action="swap" aria-label="Swap" ${to && from !== 'here' ? '' : 'disabled'}>⇅</button></section>`;
+  if (!to) return `${form}<p class="muted">Pick a destination to see which trains to take and where to change.</p>`;
+  const start = tripPlace(from), destination = tripPlace(to);
+  if (!start) return `${form}${locationNote()}<button data-action="locate" ${state.locating ? 'disabled' : ''}>Use my location</button>`;
+  const metres = metresBetween(start, destination);
+  const onFoot = metres <= 2400 ? `<p class="muted small">On foot: about ${inMinutes(walkSeconds(metres))}.</p>` : '';
+  if (!tripRequest()) return `${form}<p>There is no station near one end of this trip.</p>${onFoot}`;
+  const snapshot = planner.snapshot?.trip === tripName() ? planner.snapshot : null;
+  if (!snapshot) return `${form}${planner.loading || !planner.lastError ? '<p class="muted">Finding trains…</p>' : `<p>Could not plan this trip: ${escapeHtml(planner.lastError)}</p><button data-action="refresh">Try again</button>`}${onFoot}`;
+  // Once its first train has left, an option is no use from here.
+  const options = snapshot.board.options.filter((option) => option.legs[0].stops[0][1] >= nowSec());
+  const alerts = snapshot.board.alerts.map((alert) => `<section class="card alert"><p class="small"><strong>${escapeHtml(alert.type || 'Alert')}</strong> ${alert.routes.map(routeBullet).join('')}</p><p class="small">${alertText(alert.header)}</p></section>`).join('');
+  return `${form}${statusBar(planner)}${options.map(optionCard).join('') || '<p>No trains found for this trip right now.</p>'}${onFoot}
+    ${options.some((option) => option.legs.some((leg) => leg.estimated)) ? '<p class="muted small">~ includes a later train that is not announced yet, estimated from how often the line is running.</p>' : ''}
+    ${alerts && `<h2>Alerts on these lines</h2>${alerts}`}`;
+}
+
+// Like an open train, the itinerary being followed is kept on its own: new plans
+// start from where you are now and no longer contain it.
+function openRoute(id) {
+  let opened = null;
+  try { opened = JSON.parse(localStorage.getItem(OPEN_ROUTE_KEY)); } catch { /* unreadable: treat as none */ }
+  if (opened && routeId(opened.option) !== id) opened = null;
+  const { snapshot } = planner;
+  const option = snapshot?.board.options.find((candidate) => routeId(candidate) === id);
+  if (!option || opened?.fetchedAt >= snapshot.fetchedAt) return opened;
+  opened = { option, to: snapshot.trip.split('>')[1], fetchedAt: snapshot.fetchedAt };
+  try { localStorage.setItem(OPEN_ROUTE_KEY, JSON.stringify(opened)); } catch { /* storage full: still shown */ }
+  return opened;
+}
+
+function routeView(encodedId) {
+  const id = decodeURIComponent(encodedId ?? '');
+  const opened = openRoute(id);
+  const back = '<a class="button" href="#go">Plan again</a>';
+  if (!opened) return `<p>That itinerary is no longer on this phone.</p>${back}`;
+  const { option } = opened;
+  const now = nowSec();
+  const steps = option.legs.map((leg, index) => {
+    const [first, last] = [leg.stops[0], leg.stops.at(-1)];
+    const guess = leg.estimated ? '~' : '';
+    const walk = index === 0 ? (leg.walk ? `Walk ${inMinutes(leg.walk)} to ${escapeHtml(stopName(first[0]))}` : '')
+      : `Change${stopName(option.legs[index - 1].stops.at(-1)[0]) === stopName(first[0]) ? '' : ` to ${escapeHtml(stopName(first[0]))}`} · ${inMinutes(first[1] - option.legs[index - 1].stops.at(-1)[1])} until the next train`;
+    const count = leg.stops.length - 1;
+    const between = leg.stops.slice(1, -1).map(([stop, time]) => `<li class="${time < now ? 'past' : ''}"><span class="stop">${escapeHtml(stopName(stop))}</span><span></span><span class="clock">${clockTime(time)}</span></li>`).join('');
+    const row = ([stop, time, track], verb) => `<p class="step ${time < now ? 'past' : ''}"><span>${verb} <strong>${escapeHtml(stopName(stop))}</strong>${trackText(track)}</span><span class="eta">${time < now ? '' : guess + countdown(time, now)}</span><span class="clock">${guess}${clockTime(time)}</span></p>`;
+    return `${walk && `<p class="muted small">${walk}</p>`}<section class="card"><h2>${routeBullet(leg.route)} to ${escapeHtml(stopName(leg.toward))}</h2>
+      ${row(first, 'Board at')}
+      ${between ? `<details data-id="leg${index}"><summary class="small">Ride ${count} stops</summary><ol class="stops">${between}</ol></details>` : '<p class="small muted">Ride 1 stop</p>'}
+      ${row(last, 'Get off at')}</section>`;
+  }).join('');
+  const guess = option.legs.some((leg) => leg.estimated) ? '~' : '';
+  return `<h2>To ${escapeHtml(tripEndName(opened.to))}, arriving ${guess}${clockTime(option.arrive)}</h2>
+    <p class="muted small">Predicted as of ${clockTime(opened.fetchedAt / 1000)}, saved on this phone.${guess ? ' ~ marks trains that were not announced yet: check the board when you change.' : ''}</p>
+    ${steps}${option.walk ? `<p class="muted small">Walk ${inMinutes(option.walk)} to ${escapeHtml(tripEndName(opened.to))}</p>` : ''}${back}`;
+}
+
 function alertWhen(alert) {
   const when = (time) => new Date(time * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   if (alert.start <= nowSec()) return alert.end ? `Now, until ${when(alert.end)}` : 'Now';
@@ -335,9 +457,10 @@ function alertsView() {
 const normalize = (text) => text.toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, ' ').trim();
 const searchIndex = new Map(); // place key -> words, filled on first search
 
-function searchResults() {
-  const words = normalize(state.searchQuery).split(' ').filter(Boolean);
-  if (!words.length) return '';
+// Places matching the words, or null when there are none to search for.
+function searchPlaces(query) {
+  const words = normalize(query).split(' ').filter(Boolean);
+  if (!words.length) return null;
   const matches = [];
   for (const place of state.places) { // stations come first in the list, docks last
     if (!isUsable(place)) continue;
@@ -354,11 +477,21 @@ function searchResults() {
     if (words.every((word) => tokens.some((token) => token.startsWith(word)))) matches.push(place);
     if (matches.length === 40) break;
   }
+  return matches;
+}
+
+function placeSummary(place) {
+  const detail = { subway: () => place.complex.borough, bus: () => `Bus · ${place.heading}`, rail: () => '', bike: () => 'Citi Bike' }[place.kind]();
+  const bullets = place.kind === 'rail' ? [place.railroad, ...place.routes] : routesOf(place);
+  return `<span>${escapeHtml(place.name)} <span class="muted small">${escapeHtml(detail)}</span><br>${bullets.map(routeBullet).join('')}</span>`;
+}
+
+function searchResults() {
+  const matches = searchPlaces(state.searchQuery);
+  if (!matches) return '';
   return `<ul class="results">${matches.map((place) => {
-    const detail = { subway: () => place.complex.borough, bus: () => `Bus · ${place.heading}`, rail: () => '', bike: () => 'Citi Bike' }[place.kind]();
-    const bullets = place.kind === 'rail' ? [place.railroad, ...place.routes] : routesOf(place);
     const action = favoriteOf(place) ? '<span class="muted small">saved</span>' : `<button data-action="add" data-place="${place.key}">Add</button>`;
-    return `<li><span>${escapeHtml(place.name)} <span class="muted small">${escapeHtml(detail)}</span><br>${bullets.map(routeBullet).join('')}</span>${action}</li>`;
+    return `<li>${placeSummary(place)}${action}</li>`;
   }).join('') || '<li class="muted">No match</li>'}</ul>`;
 }
 
@@ -390,9 +523,11 @@ function aboutView() {
     <p>When the phone joins station Wi-Fi on its own, the Wi-Fi's sign-in page blocks the internet. A refresh then gives up after ${FETCH_TIMEOUT_MS / 1000} s and keeps what you had; it can never be replaced by the sign-in page. It tries again every minute, and right away when the phone reports it is back online.</p>
     <p>If that Wi-Fi keeps cutting you off, turn off <em>Auto-Join</em> (iPhone) or <em>Auto-reconnect</em> (Android) for <em>TransitWirelessWiFi</em> in Wi-Fi settings; the phone then stays on cell service.</p>
     <h2>Your location</h2>
-    <p>Used only for "Nearest first", Nearby and the map, and only after you allow it. It is never sent anywhere. The app does ask its own server for the stops it shows, which hints at where you are; the server doesn't log those requests. The map also comes from that server, not from a map company.</p>
+    <p>Used only for "Nearest first", Nearby, Go and the map, and only after you allow it. Your exact position never leaves the phone. The app does ask its own server for the stops it shows, and Go sends the stations around you with the minutes to walk to each, which tells roughly where you are. The server doesn't log or keep any of it. The map also comes from that server, not from a map company.</p>
     <h2>Buses</h2>
     <p>Bus times are predictions for buses already on their way or about to leave, so a quiet stop can show nothing. The stop list is updated with the app.</p>
+    <h2>Go</h2>
+    <p>Plans a trip on the subway, LIRR, Metro-North and the Staten Island Ferry from the trains running right now. Buses are not included. Open an itinerary before you go underground: it stays on the phone. A ~ marks a train that is not announced yet, estimated from how often the line is running; the ferry is shown every half hour, though it runs more often at rush hour. Walking times are rough.</p>
     <h2>LIRR and Metro-North</h2>
     <p>Inbound trains are the ones that end closer to Midtown than your station; the rest are outbound. Tracks show once the railroad has announced them. Cancelled trains are left out.</p>
     <h2>Citi Bike</h2>
@@ -446,15 +581,17 @@ function renderMap() {
 function render() {
   const [view, ...args] = route();
   // Don't rebuild the edit page under the keyboard on timer ticks.
-  if (view === 'stations' && document.getElementById('search') && render.lastView === 'stations') return;
+  if ((view === 'stations' || (view === 'go' && state.picking)) && document.getElementById('search') && render.lastView === view) return;
   render.lastView = view;
-  document.querySelectorAll('nav a').forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${view}`));
+  document.querySelectorAll('nav a').forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${view === 'route' ? 'go' : view}`));
   mapView.hidden = view !== 'map';
   app.hidden = view === 'map';
   if (view === 'map') { renderMap(); return; }
   const expanded = new Set([...app.querySelectorAll('details[open]')].map((details) => details.dataset.id));
   app.innerHTML = view === 'trip' ? tripView(...args)
     : view === 'nearby' ? nearbyView()
+    : view === 'go' ? goView()
+    : view === 'route' ? routeView(...args)
     : view === 'alerts' ? alertsView()
     : view === 'stations' ? stationsView()
     : view === 'about' ? aboutView()
@@ -464,7 +601,14 @@ function render() {
 
 function enterView() {
   render.lastView = null;
-  const [view] = route();
+  const [view, end, key] = route();
+  if (view === 'go' && end === 'to') { // "Go" on a place
+    if (state.placeByKey.has(key)) saveTrip({ to: key });
+    state.picking = null;
+    location.replace('#go'); // comes back here through hashchange
+    return;
+  }
+  if (state.picking) { state.picking = null; state.searchQuery = ''; }
   if (['board', 'nearby', 'map'].includes(view)) state.listHash = location.hash || '#board';
   render();
   if (view === 'map') {
@@ -493,6 +637,17 @@ document.addEventListener('click', async (event) => {
   switch (action) {
     case 'refresh': viewLoader().retryNow(); return;
     case 'locate': locate({ recenter: route()[0] === 'map', exact: true }); return;
+    case 'pick-start': state.picking = target.dataset.end; state.searchQuery = ''; render(); document.getElementById('search').focus(); return;
+    case 'pick-cancel': state.picking = null; render(); refreshView(); return;
+    case 'pick':
+      saveTrip({ [state.picking]: target.dataset.place });
+      state.picking = null;
+      state.searchQuery = '';
+      render();
+      if (state.trip.from === 'here' && wantsPosition()) locate();
+      refreshView();
+      return;
+    case 'swap': saveTrip({ from: state.trip.to, to: state.trip.from }); render(); refreshView(); return;
     case 'close-card': location.replace('#map'); return;
     case 'nearby-kind': state.nearbyKind = target.dataset.kind; render(); refreshView(); return;
     case 'nearest-first':
@@ -531,7 +686,7 @@ document.addEventListener('change', async (event) => {
 document.addEventListener('input', (event) => {
   if (event.target.id !== 'search') return;
   state.searchQuery = event.target.value;
-  document.getElementById('results').innerHTML = searchResults();
+  document.getElementById('results').innerHTML = state.picking ? pickResults() : searchResults();
 });
 
 window.addEventListener('hashchange', enterView);
@@ -553,8 +708,8 @@ async function start() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   navigator.storage?.persist?.();
   const json = (name) => fetch(name).then((response) => response.json());
-  const [complexes, railStops, busStops, docks, favorites, savedSnapshot, nearbySnapshot] = await Promise.all([
-    json('data/stations.json'), json('data/rail.json'), json('data/bus-stops.json'), json('data/docks.json'), readFavorites(), readSnapshot(), readNearby(),
+  const [complexes, railStops, busStops, docks, favorites, savedSnapshot, nearbySnapshot, planSnapshot] = await Promise.all([
+    json('data/stations.json'), json('data/rail.json'), json('data/bus-stops.json'), json('data/docks.json'), readFavorites(), readSnapshot(), readNearby(), readPlan(),
   ]);
   state.places = [...complexes.map(subwayPlace), ...railStops.map(railPlace), ...busStops.map(busPlace), ...docks.map(dockPlace)];
   state.placeByKey = new Map(state.places.map((place) => [place.key, place]));
@@ -562,6 +717,8 @@ async function start() {
   state.favorites = favorites;
   saved.snapshot = savedSnapshot;
   nearby.snapshot = nearbySnapshot;
+  planner.snapshot = planSnapshot;
+  try { Object.assign(state.trip, JSON.parse(localStorage.getItem(TRIP_KEY))); } catch { /* unreadable: start empty */ }
   try { state.position = JSON.parse(localStorage.getItem(POSITION_KEY)); } catch { /* unreadable: ask again */ }
   enterView();
   setInterval(() => {
